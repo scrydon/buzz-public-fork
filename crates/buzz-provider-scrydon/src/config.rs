@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 const PROFILE_ENV: &str = "BUZZ_PROVIDER_PROFILE";
 const TENANTS_ENV: &str = "SCRYDON_BUZZ_TENANTS_JSON";
 const DAPR_TOKEN_ENV: &str = "DAPR_API_TOKEN";
+const APP_TOKEN_ENV: &str = "APP_API_TOKEN";
 const DAPR_PORT_ENV: &str = "DAPR_HTTP_PORT";
 const NAMESPACE_ENV: &str = "BUZZ_DAPR_NAMESPACE";
 const TRUST_DOMAIN_ENV: &str = "DAPR_TRUST_DOMAIN";
@@ -82,10 +83,12 @@ impl fmt::Debug for DaprApiToken {
 pub struct ScrydonProviderConfig {
     pub(crate) dapr_base_url: String,
     pub(crate) dapr_api_token: DaprApiToken,
+    pub(crate) app_api_token: DaprApiToken,
     pub(crate) target_app_id: String,
     pub(crate) target_namespace: String,
     pub(crate) workload_namespace: String,
     pub(crate) workload_spiffe_id: String,
+    pub(crate) target_spiffe_id: String,
     pub(crate) tenants: HashMap<Uuid, ScrydonTenantMapping>,
     pub(crate) connect_timeout: Duration,
     pub(crate) circuit_failure_threshold: u32,
@@ -98,10 +101,12 @@ impl fmt::Debug for ScrydonProviderConfig {
             .debug_struct("ScrydonProviderConfig")
             .field("dapr_base_url", &self.dapr_base_url)
             .field("dapr_api_token", &self.dapr_api_token)
+            .field("app_api_token", &self.app_api_token)
             .field("target_app_id", &self.target_app_id)
             .field("target_namespace", &self.target_namespace)
             .field("workload_namespace", &self.workload_namespace)
             .field("workload_spiffe_id", &self.workload_spiffe_id)
+            .field("target_spiffe_id", &self.target_spiffe_id)
             .field("tenant_count", &self.tenants.len())
             .field("connect_timeout", &self.connect_timeout)
             .field("circuit_failure_threshold", &self.circuit_failure_threshold)
@@ -153,17 +158,22 @@ impl ScrydonProviderConfig {
             lookup(TARGET_NAMESPACE_ENV).unwrap_or_else(|| workload_namespace.clone()),
         )?;
         let token = required(DAPR_TOKEN_ENV, &lookup)?;
+        let app_token = required(APP_TOKEN_ENV, &lookup)?;
         let tenants = parse_tenants(&required(TENANTS_ENV, &lookup)?)?;
         let workload_spiffe_id =
             format!("spiffe://{trust_domain}/ns/{workload_namespace}/buzz-relay");
+        let target_spiffe_id =
+            format!("spiffe://{trust_domain}/ns/{target_namespace}/{target_app_id}");
 
         Ok(Some(Self {
             dapr_base_url: format!("http://127.0.0.1:{dapr_port}"),
             dapr_api_token: DaprApiToken(Zeroizing::new(token)),
+            app_api_token: DaprApiToken(Zeroizing::new(app_token)),
             target_app_id,
             target_namespace,
             workload_namespace,
             workload_spiffe_id,
+            target_spiffe_id,
             tenants,
             connect_timeout: Duration::from_secs(1),
             circuit_failure_threshold: 5,
@@ -183,10 +193,13 @@ impl ScrydonProviderConfig {
         Self {
             dapr_base_url,
             dapr_api_token: DaprApiToken(Zeroizing::new("test-dapr-token".to_string())),
+            app_api_token: DaprApiToken(Zeroizing::new("test-app-token".to_string())),
             target_app_id: "api-platform".to_string(),
             target_namespace: "scrydon-collaboration".to_string(),
             workload_namespace: "scrydon-collaboration".to_string(),
             workload_spiffe_id: "spiffe://scrydon.test/ns/scrydon-collaboration/buzz-relay"
+                .to_string(),
+            target_spiffe_id: "spiffe://scrydon.test/ns/scrydon-collaboration/api-platform"
                 .to_string(),
             tenants: HashMap::from([(mapping.community_id, mapping)]),
             connect_timeout: Duration::from_secs(1),
@@ -294,6 +307,7 @@ mod tests {
             (PROFILE_ENV, "scrydon".to_string()),
             (DAPR_PORT_ENV, "3500".to_string()),
             (DAPR_TOKEN_ENV, "dapr-secret-token".to_string()),
+            (APP_TOKEN_ENV, "app-secret-token".to_string()),
             (NAMESPACE_ENV, "scrydon-collaboration".to_string()),
             (TRUST_DOMAIN_ENV, "scrydon.test".to_string()),
             (
@@ -324,6 +338,7 @@ mod tests {
             .tenant(mapping.community_id, "other.example.test")
             .is_none());
         assert!(!format!("{config:?}").contains("dapr-secret-token"));
+        assert!(!format!("{config:?}").contains("app-secret-token"));
     }
 
     #[test]

@@ -279,6 +279,65 @@ pub(crate) struct ContentAdmissionInput {
     pub resource_references: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ResourceReference {
+    pub kind: String,
+    pub href: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ManagedAgentTarget {
+    pub agent_id: String,
+    pub principal_id: String,
+    pub verified_pubkey: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentDispatchInput {
+    pub author_principal_id: String,
+    pub trigger_event: serde_json::Value,
+    pub trigger_event_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_root_event_id: Option<String>,
+    pub targets: Vec<ManagedAgentTarget>,
+    pub classification_ceiling: ClassificationContext,
+    pub authorized_references: Vec<ResourceReference>,
+    pub delegation_context_sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(
+    tag = "status",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(crate) enum AgentDispatchResult {
+    Accepted {
+        dispatches: Vec<AcceptedAgentDispatch>,
+    },
+    Ignored {
+        reason: String,
+    },
+    Rejected {
+        failure: Failure,
+    },
+    Unavailable {
+        failure: Failure,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct AcceptedAgentDispatch {
+    pub dispatch_id: String,
+    pub agent_id: String,
+    pub agent_run_ref: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(
     tag = "effect",

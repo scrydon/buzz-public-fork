@@ -5,13 +5,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use buzz_provider::{
     ActorKind, AgentDispatchProvider, AgentDispatchRequest, AgentDispatchResult, AuthMechanism,
-    AuthorizationDecision, AuthorizationProvider, AuthorizationRequest, BoundedString, BoundedVec,
-    ComplianceRecord, ComplianceRecorder, ContentAdmissionDecision, ContentAdmissionProvider,
-    ContentAdmissionRequest, DecisionEffect, DefaultPrincipalResolver, OpaqueAssertion, Operation,
-    PrincipalId, PrincipalResolutionRequest, PrincipalResolver, ProviderResult, ProviderSet,
-    RequestContext, ResolvedPrincipal, ResourceDescriptor, ResourceKind, RevocationCheckRequest,
-    RevocationCommand, RevocationDecision, RevocationProvider, RevocationSelector, ScopeName,
-    CONTRACT_VERSION,
+    AuthorizationDecision, AuthorizationProvider, AuthorizationRequest,
+    AuthorizedResourceProjection, BoundedString, BoundedVec, ClassificationAudience,
+    ClassificationContext, ClassificationSchemeId, ComplianceRecord, ComplianceRecorder,
+    ContentAdmissionDecision, ContentAdmissionProvider, ContentAdmissionRequest, DecisionEffect,
+    DefaultPrincipalResolver, OpaqueAssertion, Operation, PrincipalId, PrincipalResolutionRequest,
+    PrincipalResolver, ProviderResult, ProviderSet, RequestContext, ResolvedPrincipal,
+    ResourceDescriptor, ResourceKind, RevocationCheckRequest, RevocationCommand,
+    RevocationDecision, RevocationProvider, RevocationSelector, ScopeName, CONTRACT_VERSION,
 };
 use nostr::{Event, EventBuilder, Keys, Kind};
 use uuid::Uuid;
@@ -57,6 +58,18 @@ fn resource(context: &RequestContext) -> ResourceDescriptor {
         channel_id: Some(Uuid::new_v4()),
         resource_id: None,
         event_kind: Some(1),
+    }
+}
+
+fn projection() -> AuthorizedResourceProjection {
+    AuthorizedResourceProjection {
+        projection_digest: [4; 32],
+        classification: ClassificationContext {
+            scheme_id: ClassificationSchemeId::new("fixture").expect("scheme"),
+            rank: 1,
+            compartments: BoundedVec::default(),
+            audience: ClassificationAudience::Channel,
+        },
     }
 }
 
@@ -168,6 +181,8 @@ async fn stock_provider_set_preserves_default_behavior() {
             principal,
             resource,
             event: signed_event,
+            authorization_decision_id: value("dispatch-allow"),
+            resource_projection: projection(),
             managed_agents: BoundedVec::new(vec![PrincipalId::new("agent:fixture").unwrap()])
                 .unwrap(),
         })
@@ -389,6 +404,8 @@ async fn provider_set_dispatches_every_seam_to_replacements() {
                 principal,
                 resource,
                 event: signed_event,
+                authorization_decision_id: value("dispatch-allow"),
+                resource_projection: projection(),
                 managed_agents: BoundedVec::default(),
             })
             .await

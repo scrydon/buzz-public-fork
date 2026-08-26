@@ -555,6 +555,15 @@ async fn dispatch_managed_agent_mentions(
             return;
         }
     };
+    let Some(resource_projection) = dispatch_authorization.resource_projection.clone() else {
+        warn!(
+            event_id = %stored_event.event.id,
+            "managed-agent dispatch authorization omitted its resource projection"
+        );
+        metrics::counter!("buzz_provider_agent_dispatch_total", "outcome" => "missing_projection")
+            .increment(1);
+        return;
+    };
 
     let result = state
         .providers
@@ -564,6 +573,8 @@ async fn dispatch_managed_agent_mentions(
             principal: principal.clone(),
             resource: resource.clone(),
             event: Arc::new(stored_event.event.clone()),
+            authorization_decision_id: dispatch_authorization.decision_id.clone(),
+            resource_projection,
             managed_agents,
         })
         .await;
@@ -1188,6 +1199,7 @@ async fn handle_ephemeral_event(
         principal,
         provider_resource,
         Arc::new(event.clone()),
+        None,
     )
     .await
     .map_err(|error| error.client_message())?;
@@ -1467,6 +1479,7 @@ async fn handle_agent_observer_event(
         principal,
         provider_resource,
         Arc::new(event.clone()),
+        None,
     )
     .await
     {

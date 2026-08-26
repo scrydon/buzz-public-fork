@@ -39,6 +39,10 @@ pub struct AcceptedEventEvidence {
     pub projection_digest: Option<[u8; 32]>,
     /// Classification labels returned by content admission.
     pub classifications: BoundedVec<Classification, MAX_CLASSIFICATIONS>,
+    /// Upstream Agentic output-admission decision, for internal agent events.
+    pub source_agent_decision_id: Option<DecisionId>,
+    /// Digest of the upstream Agentic result projection, for internal agent events.
+    pub source_agent_projection_digest: Option<[u8; 32]>,
 }
 
 /// Adapter-owned persistence for accepted-event compliance evidence.

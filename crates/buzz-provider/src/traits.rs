@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use crate::contracts::{
     AgentDispatchRequest, AgentDispatchResult, AuthorizationDecision, AuthorizationRequest,
     ComplianceRecord, ContentAdmissionDecision, ContentAdmissionRequest,
-    PrincipalResolutionRequest, ResolvedPrincipal, RevocationCheckRequest, RevocationCommand,
-    RevocationDecision,
+    InternalEventPublicationRequest, PrincipalResolutionRequest, ResolvedPrincipal,
+    RevocationCheckRequest, RevocationCommand, RevocationDecision,
 };
 use crate::ProviderResult;
 
@@ -66,4 +66,14 @@ pub trait AgentDispatchProvider: Send + Sync {
     /// Offers one accepted event and its resolved managed-agent targets.
     async fn dispatch(&self, request: &AgentDispatchRequest)
         -> ProviderResult<AgentDispatchResult>;
+}
+
+/// Validates a trusted workload publication and resolves its live agent principal.
+#[async_trait]
+pub trait InternalEventPublicationProvider: Send + Sync {
+    /// Returns the current agent principal authorized to enter normal ingest.
+    async fn authorize(
+        &self,
+        request: &InternalEventPublicationRequest,
+    ) -> ProviderResult<ResolvedPrincipal>;
 }

@@ -29,6 +29,7 @@ impl OperationDescriptor {
     pub const REVOCATION_CHECK: Self = Self::new("revocation.check", 5);
     pub const REVOCATION_STREAM: Self = Self::new("revocation.stream", 35);
     pub const OUTCOME_APPEND: Self = Self::new("outcome.append", 5);
+    pub const AGENT_DISPATCH: Self = Self::new("agent.dispatch", 10);
     pub const CONTENT_ADMISSION: Self = Self {
         operation: "content.admit",
         timeout: Duration::from_secs(15),

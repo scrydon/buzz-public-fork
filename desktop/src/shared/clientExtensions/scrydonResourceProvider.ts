@@ -108,9 +108,10 @@ function currentChannel(context: ReferenceContext): string | null {
   return context.channelId?.trim() || null;
 }
 
-function parseHref(
-  resourceOrigin: string,
+/** Strictly parses the opaque resource-link shape emitted by Scrydon. */
+export function parseScrydonResourceHref(
   href: string,
+  resourceOrigin?: string,
 ): ReferenceTarget | null {
   let parsed: URL;
   try {
@@ -120,7 +121,7 @@ function parseHref(
   }
   if (
     parsed.protocol !== "https:" ||
-    parsed.origin !== resourceOrigin ||
+    (resourceOrigin !== undefined && parsed.origin !== resourceOrigin) ||
     parsed.username ||
     parsed.password ||
     parsed.search ||
@@ -182,7 +183,10 @@ export function createScrydonResourceProvider(
   ) {
     const channelId = currentChannel(context);
     if (!channelId) return null;
-    const parsed = parseHref(options.resourceOrigin, reference.href);
+    const parsed = parseScrydonResourceHref(
+      reference.href,
+      options.resourceOrigin,
+    );
     if (
       !parsed ||
       parsed.id !== reference.id ||
@@ -236,9 +240,9 @@ export function createScrydonResourceProvider(
       );
       if (decoded.result.status !== "available") return [];
       return decoded.result.items.flatMap((item) => {
-        const reference = parseHref(
-          options.resourceOrigin,
+        const reference = parseScrydonResourceHref(
           item.reference.href,
+          options.resourceOrigin,
         );
         if (!reference || reference.kind !== item.reference.kind) return [];
         return [
@@ -250,7 +254,7 @@ export function createScrydonResourceProvider(
         ];
       });
     },
-    parseHref: (href) => parseHref(options.resourceOrigin, href),
+    parseHref: (href) => parseScrydonResourceHref(href, options.resourceOrigin),
     async hydrate(input) {
       try {
         const representation = await hydrate(

@@ -48,6 +48,10 @@ pub type DispatchId = BoundedString<256>;
 pub type PrincipalRecordId = BoundedString<256>;
 /// Stable identifier for a provider-owned classification scheme.
 pub type ClassificationSchemeId = BoundedString<256>;
+/// Bounded Dapr or other workload application identifier.
+pub type WorkloadId = BoundedString<63>;
+/// Bounded SPIFFE workload identifier.
+pub type WorkloadSpiffeId = BoundedString<512>;
 
 /// Credential-free reference to an authority-owned principal/key binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -597,8 +601,69 @@ pub struct AgentDispatchRequest {
     pub resource: ResourceDescriptor,
     /// Exact accepted signed event.
     pub event: Arc<Event>,
+    /// Authorization decision that admitted the managed-agent dispatch.
+    pub authorization_decision_id: DecisionId,
+    /// Authoritative resource projection returned by the dispatch authorization.
+    ///
+    /// Agent bridges must derive delegated classification ceilings from this
+    /// server-owned projection, never from event content or tags.
+    pub resource_projection: AuthorizedResourceProjection,
     /// Explicit managed-agent principals resolved from validated mentions.
     pub managed_agents: BoundedVec<PrincipalId, MAX_DISPATCH_AGENTS>,
+}
+
+/// Trusted service caller metadata for an internal signed-event publication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InternalEventCaller {
+    /// Authenticated caller application identifier.
+    pub app_id: WorkloadId,
+    /// Authenticated caller namespace.
+    pub namespace: WorkloadId,
+    /// Application-channel token presented by the service mesh.
+    pub app_token: OpaqueAssertion,
+}
+
+/// Workload projection carried in an internal publication envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkloadIdentity {
+    /// Calling application identifier.
+    pub app_id: WorkloadId,
+    /// Calling workload namespace.
+    pub namespace: WorkloadId,
+    /// Exact SPIFFE identifier for the workload.
+    pub spiffe_id: WorkloadSpiffeId,
+}
+
+/// A signed event proposed by a trusted internal publisher for normal ingest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InternalEventPublicationRequest {
+    /// Server-derived tenant and correlation context.
+    pub context: RequestContext,
+    /// Authoritative organization identifier carried by the bounded envelope.
+    pub organization_id: Uuid,
+    /// Optional authoritative workspace boundary.
+    pub workspace_id: Option<Uuid>,
+    /// Optional authoritative workspace-environment boundary.
+    pub workspace_environment_id: Option<Uuid>,
+    /// Service-mesh caller proof extracted from transport headers.
+    pub caller: InternalEventCaller,
+    /// Workload identity projected in the request body.
+    pub workload: WorkloadIdentity,
+    /// Proposed agent principal; providers must validate it before returning it.
+    pub principal: ResolvedPrincipal,
+    /// Exact signed event that will enter the normal ingest path.
+    pub event: Arc<Event>,
+    /// Server-validated channel target.
+    pub channel_id: Uuid,
+    /// Provider-owned dispatch identifier to which the projection belongs.
+    pub dispatch_id: Uuid,
+    /// Monotonic projection sequence within the dispatch.
+    pub sequence: u64,
+    /// Digest of the admitted agent projection.
+    pub projection_digest: [u8; 32],
+    /// Output-policy decision that admitted the projection.
+    pub output_decision_id: DecisionId,
 }
 
 /// Result returned after offering an accepted event for managed-agent dispatch.

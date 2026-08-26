@@ -59,7 +59,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let admin_router = admin_enabled
         .then(|| Router::new().nest("/api/admin/v1", api::admin::router(state.clone())));
 
-    let api_router = Router::new()
+    let mut api_router = Router::new()
         // WebSocket + NIP-11
         .route("/", get(nip11_or_ws_handler))
         .route("/info", get(relay_info_handler))
@@ -137,7 +137,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/huddle/{channel_id}/audio",
             get(audio::handler::ws_audio_handler),
-        )
+        );
+    if state.providers.internal_event_publication.is_some() {
+        api_router = api_router.route(api::agent_publish::PATH, post(api::agent_publish::publish));
+    }
+    let api_router = api_router
         // Reject request bodies larger than 1 MB to prevent resource exhaustion.
         .layer(RequestBodyLimitLayer::new(1024 * 1024))
         .with_state(state.clone());

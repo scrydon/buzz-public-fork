@@ -24,6 +24,20 @@ use crate::state::AppState;
 /// Dedicated signed AUTH-event tag carrying an opaque provider assertion.
 pub(crate) const ASSERTION_TAG: &str = "assertion";
 
+/// Upstream Agentic admission evidence carried by an internal publication.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgentSourceEvidence {
+    pub(crate) decision_id: DecisionId,
+    pub(crate) projection_digest: [u8; 32],
+}
+
+/// Provider decisions committed atomically with an accepted relay event.
+pub(crate) struct ProviderEventDecisionEvidence<'a> {
+    pub(crate) allowed: &'a AllowedDecision,
+    pub(crate) admitted: &'a AdmittedContent,
+    pub(crate) source_agent: Option<AgentSourceEvidence>,
+}
+
 /// Sanitized failure at a relay/provider enforcement point.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GateError {
@@ -152,6 +166,11 @@ impl OutcomeDecisionRefs {
         self.agent = Some(decision_id);
         self
     }
+
+    fn with_optional_agent(mut self, decision_id: Option<&DecisionId>) -> Self {
+        self.agent = decision_id.cloned();
+        self
+    }
 }
 
 /// Transaction-bound evidence for a provider-admitted event.
@@ -197,11 +216,18 @@ pub(crate) fn provider_event_commit_hook(
     principal: &ResolvedPrincipal,
     resource: &ResourceDescriptor,
     event: &Event,
-    allowed: &AllowedDecision,
-    admitted: &AdmittedContent,
+    decisions: ProviderEventDecisionEvidence<'_>,
 ) -> Option<ProviderEventCommitHook> {
     let committer = Arc::clone(state.accepted_event_committer.as_ref()?);
     let event_id = event.id.to_bytes();
+    let source_agent_decision_id = decisions
+        .source_agent
+        .as_ref()
+        .map(|source| source.decision_id.clone());
+    let source_agent_projection_digest = decisions
+        .source_agent
+        .as_ref()
+        .map(|source| source.projection_digest);
     Some(ProviderEventCommitHook {
         committer,
         evidence: AcceptedEventEvidence {
@@ -209,17 +235,21 @@ pub(crate) fn provider_event_commit_hook(
             principal: principal.clone(),
             resource: resource.clone(),
             event_id,
-            authorization_decision_id: allowed.decision_id.clone(),
-            content_admission_decision_id: admitted.decision_id.clone(),
-            classification: allowed
+            authorization_decision_id: decisions.allowed.decision_id.clone(),
+            content_admission_decision_id: decisions.admitted.decision_id.clone(),
+            classification: decisions
+                .allowed
                 .resource_projection
                 .as_ref()
                 .map(|projection| projection.classification.clone()),
-            projection_digest: allowed
+            projection_digest: decisions
+                .allowed
                 .resource_projection
                 .as_ref()
                 .map(|projection| projection.projection_digest),
-            classifications: admitted.classifications.clone(),
+            classifications: decisions.admitted.classifications.clone(),
+            source_agent_decision_id,
+            source_agent_projection_digest,
         },
         correlation_id: context.correlation_id,
     })
@@ -706,6 +736,7 @@ pub(crate) async fn gate_event_write(
     principal: ResolvedPrincipal,
     resource: ResourceDescriptor,
     event: Arc<Event>,
+    source_agent_decision_id: Option<&DecisionId>,
 ) -> Result<(AllowedDecision, AdmittedContent), GateError> {
     let event_id = event.id.to_bytes();
     if let Err(error) = check_revocation(state, context.clone(), principal.clone()).await {
@@ -720,7 +751,8 @@ pub(crate) async fn gate_event_write(
                 Operation::EventWrite,
                 resource,
                 DecisionEffect::Rejected,
-                OutcomeDecisionRefs::revocation(decision_id.clone()),
+                OutcomeDecisionRefs::revocation(decision_id.clone())
+                    .with_optional_agent(source_agent_decision_id),
                 Some(event_id),
                 code.as_str(),
             )
@@ -752,7 +784,8 @@ pub(crate) async fn gate_event_write(
                     Operation::EventWrite,
                     resource,
                     DecisionEffect::Rejected,
-                    OutcomeDecisionRefs::authorization(decision_id.clone()),
+                    OutcomeDecisionRefs::authorization(decision_id.clone())
+                        .with_optional_agent(source_agent_decision_id),
                     Some(event_id),
                     code.as_str(),
                 )
@@ -768,7 +801,8 @@ pub(crate) async fn gate_event_write(
         Operation::EventWrite,
         resource.clone(),
         DecisionEffect::Accepted,
-        OutcomeDecisionRefs::authorization(allowed.decision_id.clone()),
+        OutcomeDecisionRefs::authorization(allowed.decision_id.clone())
+            .with_optional_agent(source_agent_decision_id),
         Some(event_id),
         "policy_allowed",
     )
@@ -801,7 +835,8 @@ pub(crate) async fn gate_event_write(
                     resource,
                     DecisionEffect::Rejected,
                     OutcomeDecisionRefs::authorization(allowed.decision_id.clone())
-                        .with_content(decision_id.clone()),
+                        .with_content(decision_id.clone())
+                        .with_optional_agent(source_agent_decision_id),
                     Some(event_id),
                     code.as_str(),
                 )
@@ -818,7 +853,8 @@ pub(crate) async fn gate_event_write(
         resource,
         DecisionEffect::Accepted,
         OutcomeDecisionRefs::authorization(allowed.decision_id.clone())
-            .with_content(admitted.decision_id.clone()),
+            .with_content(admitted.decision_id.clone())
+            .with_optional_agent(source_agent_decision_id),
         Some(event_id),
         "content_admitted",
     )
@@ -1224,21 +1260,32 @@ mod tests {
             &principal,
             &resource,
             &event,
-            &allowed,
-            &admitted,
+            ProviderEventDecisionEvidence {
+                allowed: &allowed,
+                admitted: &admitted,
+                source_agent: None,
+            },
         )
         .is_none());
 
         let configured =
             stock_state.with_accepted_event_committer(Arc::new(NoopAcceptedEventCommitter));
+        let source_agent_decision =
+            DecisionId::new("agent-output:test").expect("source agent decision");
         let hook = provider_event_commit_hook(
             &configured,
             &context,
             &principal,
             &resource,
             &event,
-            &allowed,
-            &admitted,
+            ProviderEventDecisionEvidence {
+                allowed: &allowed,
+                admitted: &admitted,
+                source_agent: Some(AgentSourceEvidence {
+                    decision_id: source_agent_decision.clone(),
+                    projection_digest: [9; 32],
+                }),
+            },
         )
         .expect("configured committer creates a hook");
 
@@ -1247,6 +1294,11 @@ mod tests {
             hook.evidence.authorization_decision_id.as_str(),
             "authorization:test"
         );
+        assert_eq!(
+            hook.evidence.source_agent_decision_id,
+            Some(source_agent_decision)
+        );
+        assert_eq!(hook.evidence.source_agent_projection_digest, Some([9; 32]));
         assert_eq!(
             hook.evidence.content_admission_decision_id.as_str(),
             "admission:test"
@@ -1279,7 +1331,7 @@ mod tests {
         let context = principal_context(&principal, correlation_from_event(&event), None);
         let resource = event_resource(&context, &event, None).expect("event resource");
 
-        let result = gate_event_write(&state, context, principal, resource, event).await;
+        let result = gate_event_write(&state, context, principal, resource, event, None).await;
 
         assert!(matches!(result, Err(GateError::Denied { .. })));
         assert_eq!(admission_calls.load(Ordering::SeqCst), 0);
@@ -1316,7 +1368,7 @@ mod tests {
         let context = principal_context(&principal, correlation_from_event(&event), None);
         let resource = event_resource(&context, &event, None).expect("event resource");
 
-        let result = gate_event_write(&state, context, principal, resource, event).await;
+        let result = gate_event_write(&state, context, principal, resource, event, None).await;
 
         assert!(matches!(
             result,
@@ -1352,7 +1404,8 @@ mod tests {
         let context = principal_context(&principal, correlation_from_event(&event), None);
         let resource = event_resource(&context, &event, None).expect("event resource");
 
-        let error = match gate_event_write(&state, context, principal, resource, event).await {
+        let error = match gate_event_write(&state, context, principal, resource, event, None).await
+        {
             Err(error) => error,
             Ok(_) => panic!("remediation must reject the original signed event"),
         };

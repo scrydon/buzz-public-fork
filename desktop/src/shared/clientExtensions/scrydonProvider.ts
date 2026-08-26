@@ -4,6 +4,7 @@ import type { Identity } from "@/shared/api/identityTypes";
 import type { RelayEvent } from "@/shared/api/types";
 import { createComponentExtensionRegistry } from "./componentRegistry";
 import type { ClientProviderOverrides } from "./registry";
+import { scrydonAgentProjectionExtension } from "./ScrydonAgentProjection";
 import { scrydonResourceReferenceExtension } from "./ScrydonResourceReference";
 import { createScrydonResourceProvider } from "./scrydonResourceProvider";
 import type {
@@ -664,6 +665,7 @@ export function createScrydonClientProviderOverrides(
       ? { openExternal: dependencies.openExternal }
       : {}),
   });
+  dependencies.components.registerEvent(scrydonAgentProjectionExtension);
   dependencies.components.registerReference(scrydonResourceReferenceExtension);
 
   return {

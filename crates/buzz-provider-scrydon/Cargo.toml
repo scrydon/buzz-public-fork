@@ -12,16 +12,18 @@ async-trait = "0.1"
 buzz-provider = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
+nostr = { workspace = true }
 reqwest = { workspace = true, features = ["stream"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+subtle = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+url = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true }
-nostr = { workspace = true }

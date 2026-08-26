@@ -14,7 +14,7 @@ use crate::contracts::{
 };
 use crate::traits::{
     AgentDispatchProvider, AuthorizationProvider, ComplianceRecorder, ContentAdmissionProvider,
-    PrincipalResolver, RevocationProvider,
+    InternalEventPublicationProvider, PrincipalResolver, RevocationProvider,
 };
 use crate::{ProviderError, ProviderResult};
 
@@ -186,6 +186,10 @@ pub struct ProviderSet {
     pub compliance: Arc<dyn ComplianceRecorder>,
     /// Governed managed-agent dispatcher.
     pub agent_dispatch: Arc<dyn AgentDispatchProvider>,
+    /// Optional trusted-workload adapter for signed internal event publication.
+    ///
+    /// `None` preserves stock Buzz behavior and keeps the internal route absent.
+    pub internal_event_publication: Option<Arc<dyn InternalEventPublicationProvider>>,
 }
 
 impl ProviderSet {
@@ -205,7 +209,17 @@ impl ProviderSet {
             revocation,
             compliance,
             agent_dispatch,
+            internal_event_publication: None,
         }
+    }
+
+    /// Adds the opt-in trusted-workload signed-event publication seam.
+    pub fn with_internal_event_publication(
+        mut self,
+        provider: Arc<dyn InternalEventPublicationProvider>,
+    ) -> Self {
+        self.internal_event_publication = Some(provider);
+        self
     }
 }
 

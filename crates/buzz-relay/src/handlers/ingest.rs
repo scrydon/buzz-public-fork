@@ -44,7 +44,8 @@ use nostr::Event;
 
 use crate::provider_gate::{
     correlation_from_event, event_resource, gate_event_write, principal_context,
-    provider_event_commit_hook, GateError, ProviderEventCommitHook,
+    provider_event_commit_hook, AgentSourceEvidence, GateError, ProviderEventCommitHook,
+    ProviderEventDecisionEvidence,
 };
 use crate::state::AppState;
 
@@ -232,6 +233,21 @@ pub enum IngestAuth {
         /// Tenant-bound identity resolved after NIP-98 or dev verification.
         principal: ResolvedPrincipal,
     },
+    /// Trusted service-mesh publication of a centrally signed managed-agent event.
+    InternalPublication {
+        /// Managed-agent public key that signed the exact event.
+        pubkey: nostr::PublicKey,
+        /// Narrow local scope assigned by the internal publication route.
+        scopes: Vec<Scope>,
+        /// Provider-specific event kinds admitted only through this route.
+        extension_kinds: Vec<u32>,
+        /// Tenant-bound managed-agent principal validated by the provider.
+        principal: ResolvedPrincipal,
+        /// Central Agentic output-admission decision carried into relay evidence.
+        source_agent_decision_id: DecisionId,
+        /// Digest of the exact Agentic result projection admitted upstream.
+        source_agent_projection_digest: [u8; 32],
+    },
 }
 
 fn map_provider_gate_error(error: GateError) -> IngestError {
@@ -257,7 +273,9 @@ impl IngestAuth {
     /// The authenticated public key.
     pub fn pubkey(&self) -> &nostr::PublicKey {
         match self {
-            Self::Nip42 { pubkey, .. } | Self::Http { pubkey, .. } => pubkey,
+            Self::Nip42 { pubkey, .. }
+            | Self::Http { pubkey, .. }
+            | Self::InternalPublication { pubkey, .. } => pubkey,
         }
     }
 
@@ -269,14 +287,18 @@ impl IngestAuth {
     /// Permission scopes for this auth context.
     pub fn scopes(&self) -> &[Scope] {
         match self {
-            Self::Nip42 { scopes, .. } | Self::Http { scopes, .. } => scopes,
+            Self::Nip42 { scopes, .. }
+            | Self::Http { scopes, .. }
+            | Self::InternalPublication { scopes, .. } => scopes,
         }
     }
 
     /// Centrally resolved, tenant-bound principal for policy and audit gates.
     pub fn principal(&self) -> &ResolvedPrincipal {
         match self {
-            Self::Nip42 { principal, .. } | Self::Http { principal, .. } => principal,
+            Self::Nip42 { principal, .. }
+            | Self::Http { principal, .. }
+            | Self::InternalPublication { principal, .. } => principal,
         }
     }
 
@@ -284,7 +306,7 @@ impl IngestAuth {
     pub fn conn_id(&self) -> Option<Uuid> {
         match self {
             Self::Nip42 { conn_id, .. } => Some(*conn_id),
-            Self::Http { .. } => None,
+            Self::Http { .. } | Self::InternalPublication { .. } => None,
         }
     }
 
@@ -303,7 +325,31 @@ impl IngestAuth {
 
     /// Whether this auth context is an HTTP request (not WebSocket).
     pub fn is_http(&self) -> bool {
-        matches!(self, Self::Http { .. })
+        matches!(self, Self::Http { .. } | Self::InternalPublication { .. })
+    }
+
+    fn internal_extension_kind_allowed(&self, kind: u32) -> bool {
+        matches!(
+            self,
+            Self::InternalPublication {
+                extension_kinds,
+                ..
+            } if extension_kinds.contains(&kind)
+        )
+    }
+
+    fn source_agent_evidence(&self) -> Option<AgentSourceEvidence> {
+        match self {
+            Self::InternalPublication {
+                source_agent_decision_id,
+                source_agent_projection_digest,
+                ..
+            } => Some(AgentSourceEvidence {
+                decision_id: source_agent_decision_id.clone(),
+                projection_digest: *source_agent_projection_digest,
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -323,12 +369,14 @@ async fn gate_provider_ingest_event(
         auth.conn_id(),
     );
     let resource = event_resource(&context, event, channel_id).map_err(map_provider_gate_error)?;
+    let source_agent = auth.source_agent_evidence();
     let (allowed, admitted) = gate_event_write(
         state,
         context.clone(),
         auth.principal().clone(),
         resource.clone(),
         Arc::clone(event),
+        source_agent.as_ref().map(|source| &source.decision_id),
     )
     .await
     .map_err(map_provider_gate_error)?;
@@ -344,8 +392,11 @@ async fn gate_provider_ingest_event(
             auth.principal(),
             &resource,
             event,
-            &allowed,
-            &admitted,
+            ProviderEventDecisionEvidence {
+                allowed: &allowed,
+                admitted: &admitted,
+                source_agent,
+            },
         ),
     })
 }
@@ -2421,6 +2472,7 @@ async fn ingest_event_inner(
 
     let required = match required_scope_for_kind(kind_u32, &event) {
         Ok(scope) => scope,
+        Err(_) if auth.internal_extension_kind_allowed(kind_u32) => Scope::MessagesWrite,
         Err(msg) => return Err(IngestError::Rejected(msg.into())),
     };
     // NIP-43: relay admin commands are global — channel-scoped tokens cannot

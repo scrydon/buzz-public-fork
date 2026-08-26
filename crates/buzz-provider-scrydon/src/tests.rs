@@ -7,12 +7,15 @@ use axum::http::HeaderMap;
 use axum::routing::post;
 use axum::{Json, Router};
 use buzz_provider::{
-    AuthMechanism, AuthorizationDecision, AuthorizationRequest, BoundedVec, ComplianceRecord,
-    ContentAdmissionRequest, DecisionEffect, OpaqueAssertion, Operation,
-    PrincipalResolutionRequest, ProviderError, RequestContext, ResourceDescriptor, ResourceKind,
-    RevocationCheckRequest, ScopeName, TenantHost, CONTRACT_VERSION,
+    ActorKind, AgentDispatchRequest, AgentDispatchResult, AuthMechanism, AuthorizationDecision,
+    AuthorizationRequest, BoundedVec, ComplianceRecord, ContentAdmissionRequest, DecisionEffect,
+    DecisionId, InternalEventCaller, InternalEventPublicationRequest, OpaqueAssertion, Operation,
+    PrincipalBindingReference, PrincipalId, PrincipalRecordId, PrincipalResolutionRequest,
+    ProviderError, RequestContext, ResolvedPrincipal, ResourceDescriptor, ResourceKind,
+    RevocationCheckRequest, ScopeName, SubjectId, TenantHost, WorkloadId, WorkloadIdentity,
+    WorkloadSpiffeId, CONTRACT_VERSION,
 };
-use nostr::{EventBuilder, Keys, Kind};
+use nostr::{EventBuilder, Keys, Kind, Tag};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use uuid::Uuid;
@@ -140,6 +143,20 @@ async fn mock_operation(
         "outcome.append" => json!({
             "status": "recorded",
             "evidenceId": "event-log:outcome:1"
+        }),
+        "agent.dispatch" => json!({
+            "status": "accepted",
+            "dispatches": body["input"]["targets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(index, target)| json!({
+                    "dispatchId": Uuid::from_u128(100 + index as u128),
+                    "agentId": target["agentId"],
+                    "agentRunRef": format!("agent-run:{index}"),
+                }))
+                .collect::<Vec<_>>()
         }),
         _ => json!({
             "status": "unavailable",
@@ -337,6 +354,194 @@ async fn invokes_the_exact_scrydon_contract_without_leaking_the_assertion() {
     assert_eq!(
         captures[2].body["input"]["classification"]["audience"],
         "channel"
+    );
+}
+
+#[tokio::test]
+async fn delegates_managed_mentions_with_authoritative_classification_and_opaque_references() {
+    let (providers, state, context) = fixture().await;
+    let keys = Keys::generate();
+    let principal = providers
+        .principal_resolver
+        .resolve(&PrincipalResolutionRequest {
+            context: context.clone(),
+            verified_pubkey: keys.public_key().to_bytes(),
+            mechanism: AuthMechanism::Nip42,
+            authentication_event_id: Some([8; 32]),
+            upstream_scopes: BoundedVec::new(
+                vec![ScopeName::new("messages:write").expect("scope")],
+            )
+            .expect("scopes"),
+            assertion: Some(OpaqueAssertion::new("one-time-secret").expect("assertion")),
+        })
+        .await
+        .expect("principal");
+    let channel_id = Uuid::new_v4();
+    let reference_id = Uuid::new_v4();
+    let reference = format!(
+        "https://platform.example.test/api/collaboration/resources/v1/table/{reference_id}"
+    );
+    let event = Arc::new(
+        EventBuilder::new(Kind::Custom(9), format!("Review {reference}"))
+            .tags([Tag::parse(["h", &channel_id.to_string()]).expect("h tag")])
+            .sign_with_keys(&keys)
+            .expect("signed message"),
+    );
+    let resource = ResourceDescriptor {
+        kind: ResourceKind::Event,
+        community_id: context.community_id,
+        channel_id: Some(channel_id),
+        resource_id: None,
+        event_kind: Some(9),
+    };
+    let authorization = providers
+        .authorization
+        .authorize(&AuthorizationRequest {
+            context: context.clone(),
+            principal: principal.clone(),
+            operation: Operation::AgentDispatch,
+            resource: resource.clone(),
+            metadata_digest: Some(event.id.to_bytes()),
+        })
+        .await
+        .expect("dispatch authorization");
+    let (authorization_decision_id, resource_projection) = match authorization {
+        AuthorizationDecision::Allow {
+            decision_id,
+            resource_projection: Some(resource_projection),
+            ..
+        } => (decision_id, resource_projection),
+        _ => panic!("expected dispatch projection"),
+    };
+    let target_pubkey = "a".repeat(64);
+    let result = providers
+        .agent_dispatch
+        .dispatch(&AgentDispatchRequest {
+            context,
+            principal,
+            resource,
+            event: Arc::clone(&event),
+            authorization_decision_id,
+            resource_projection,
+            managed_agents: BoundedVec::new(vec![PrincipalId::new(format!(
+                "nostr:{target_pubkey}"
+            ))
+            .expect("target")])
+            .expect("targets"),
+        })
+        .await
+        .expect("agent dispatch");
+    assert!(matches!(result, AgentDispatchResult::Accepted { .. }));
+
+    let captures = state.captures.lock().expect("captures");
+    let dispatch = captures
+        .iter()
+        .find(|capture| capture.operation == "agent.dispatch")
+        .expect("dispatch captured");
+    assert_eq!(
+        dispatch.body["input"]["triggerEventSha256"],
+        event.id.to_hex()
+    );
+    assert_eq!(
+        dispatch.body["input"]["classificationCeiling"]["audience"],
+        "channel"
+    );
+    assert_eq!(
+        dispatch.body["input"]["targets"][0]["verifiedPubkey"],
+        target_pubkey
+    );
+    assert_eq!(
+        dispatch.body["input"]["authorizedReferences"][0]["href"],
+        reference
+    );
+    assert_eq!(
+        dispatch.body["input"]["delegationContextSha256"]
+            .as_str()
+            .map(str::len),
+        Some(64)
+    );
+}
+
+#[tokio::test]
+async fn accepts_only_the_exact_dapr_agent_publication_identity() {
+    let (providers, state, mut context) = fixture().await;
+    context.connection_id = None;
+    let keys = Keys::generate();
+    let channel_id = Uuid::new_v4();
+    let dispatch_id = Uuid::new_v4();
+    let channel = channel_id.to_string();
+    let dispatch = dispatch_id.to_string();
+    let event = Arc::new(
+        EventBuilder::new(Kind::Custom(9), "Governed agent result.")
+            .tags([
+                Tag::parse(["h", channel.as_str()]).expect("channel tag"),
+                Tag::parse(["scrydon-agent", "1", dispatch.as_str(), "completed"])
+                    .expect("agent tag"),
+            ])
+            .sign_with_keys(&keys)
+            .expect("signed agent event"),
+    );
+    let principal = ResolvedPrincipal {
+        version: CONTRACT_VERSION,
+        community_id: context.community_id,
+        tenant_host: context.tenant_host.clone(),
+        principal_id: PrincipalId::new("principal:agent-analyst").expect("principal id"),
+        subject_id: SubjectId::new("agent-analyst").expect("subject id"),
+        actor_kind: ActorKind::Agent,
+        verified_pubkey: keys.public_key().to_bytes(),
+        authority_binding: Some(PrincipalBindingReference {
+            principal_record_id: PrincipalRecordId::new(Uuid::new_v4().to_string())
+                .expect("principal record"),
+            binding_digest: [9; 32],
+        }),
+        scopes: BoundedVec::new(vec![ScopeName::new("messages:write").expect("scope")])
+            .expect("scopes"),
+        session_id: None,
+        session_generation: 0,
+        device_generation: 1,
+        member_generation: 0,
+        valid_until_unix_ms: Some(context.observed_at_unix_ms + 60_000),
+    };
+    let request = InternalEventPublicationRequest {
+        context,
+        organization_id: state.organization_id,
+        workspace_id: None,
+        workspace_environment_id: None,
+        caller: InternalEventCaller {
+            app_id: WorkloadId::new("api-platform").expect("caller app"),
+            namespace: WorkloadId::new("scrydon-collaboration").expect("caller namespace"),
+            app_token: OpaqueAssertion::new("test-app-token").expect("app token"),
+        },
+        workload: WorkloadIdentity {
+            app_id: WorkloadId::new("api-platform").expect("workload app"),
+            namespace: WorkloadId::new("scrydon-collaboration").expect("workload namespace"),
+            spiffe_id: WorkloadSpiffeId::new(
+                "spiffe://scrydon.test/ns/scrydon-collaboration/api-platform",
+            )
+            .expect("workload SPIFFE id"),
+        },
+        principal: principal.clone(),
+        event,
+        channel_id,
+        dispatch_id,
+        sequence: 1,
+        projection_digest: [8; 32],
+        output_decision_id: DecisionId::new("agent-output:decision-1").expect("output decision"),
+    };
+    let provider = providers
+        .internal_event_publication
+        .as_ref()
+        .expect("Scrydon publication provider");
+    assert_eq!(
+        provider.authorize(&request).await.expect("publication"),
+        principal
+    );
+
+    let mut forged = request;
+    forged.caller.app_token = OpaqueAssertion::new("wrong-app-token").expect("forged token");
+    assert_eq!(
+        provider.authorize(&forged).await,
+        Err(ProviderError::InvalidResponse)
     );
 }
 
