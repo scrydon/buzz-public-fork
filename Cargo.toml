@@ -7,6 +7,7 @@ members = [
     "crates/buzz-db",
     "crates/buzz-pubsub",
     "crates/buzz-auth",
+    "crates/buzz-provider",
     "crates/buzz-search",
     "crates/buzz-audit",
     "crates/buzz-acp",
@@ -138,6 +139,7 @@ buzz-conformance = { path = "crates/buzz-conformance" }
 buzz-db = { path = "crates/buzz-db" }
 buzz-deletion = { path = "crates/buzz-deletion" }
 buzz-auth = { path = "crates/buzz-auth" }
+buzz-provider = { path = "crates/buzz-provider" }
 buzz-pubsub = { path = "crates/buzz-pubsub" }
 buzz-search = { path = "crates/buzz-search" }
 buzz-audit = { path = "crates/buzz-audit" }

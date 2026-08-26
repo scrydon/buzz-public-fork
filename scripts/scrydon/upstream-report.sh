@@ -174,7 +174,7 @@ emit_file_list "Files changed on both sides" "$report_root/overlap-files" 80
 emit_file_list "Downstream files absent from the patch ledger" "$report_root/undocumented-files" 80
 emit_matching_paths "Migration and persistence changes" '(^|/)(migrations?|schema)(/|\.|$)|\.sql$' "$report_root/migration-files"
 emit_matching_paths "Dependency and toolchain changes" '(^|/)(Cargo\.(toml|lock)|package\.json|pnpm-lock\.yaml|pubspec\.(yaml|lock)|hermit\.hcl)$' "$report_root/dependency-files"
-emit_matching_paths "Protocol, identity, authorization, and cryptography changes" '(buzz-auth|handlers/(auth|event|req)|connection\.rs|kind\.rs|nip[-_0-9]*|crypto|signature|SECURITY\.md)' "$report_root/security-files"
+emit_matching_paths "Protocol, identity, authorization, and cryptography changes" '(buzz-auth|buzz-provider|handlers/(auth|event|req)|connection\.rs|kind\.rs|nip[-_0-9]*|crypto|signature|SECURITY\.md)' "$report_root/security-files"
 emit_matching_paths "Egress, media, network, and deployment changes" '(media|webhook|link.preview|egress|network|Dockerfile|docker|deploy|helm|\.github/workflows)' "$report_root/egress-files"
 
 cat <<'EOF'

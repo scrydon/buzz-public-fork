@@ -63,9 +63,11 @@ git -C "$fixture_root" commit --quiet -m "base"
 base_sha="$(git -C "$fixture_root" rev-parse HEAD)"
 
 git -C "$fixture_root" switch --quiet --create upstream
-mkdir -p "$fixture_root/migrations" "$fixture_root/crates/buzz-auth/src"
+mkdir -p "$fixture_root/migrations" "$fixture_root/crates/buzz-auth/src" \
+  "$fixture_root/crates/buzz-provider/src"
 printf '%s\n' 'CREATE TABLE fixture (id integer);' >"$fixture_root/migrations/9999_fixture.sql"
 printf 'auth change\n' >"$fixture_root/crates/buzz-auth/src/provider.rs"
+printf 'provider seam change\n' >"$fixture_root/crates/buzz-provider/src/lib.rs"
 git -C "$fixture_root" add migrations crates
 git -C "$fixture_root" commit --quiet -m "upstream changes"
 
@@ -97,6 +99,7 @@ assert_contains "$fixture_root/report.md" "New upstream commits | 1"
 assert_contains "$fixture_root/report.md" "Downstream patch commits | 1"
 assert_contains "$fixture_root/report.md" 'migrations/9999_fixture.sql'
 assert_contains "$fixture_root/report.md" 'crates/buzz-auth/src/provider.rs'
+assert_contains "$fixture_root/report.md" 'crates/buzz-provider/src/lib.rs'
 assert_contains "$fixture_root/report.md" "Ledger coverage | 0 undocumented | 0 | **PASS**"
 
 printf 'not in ledger\n' >"$fixture_root/UNTRACKED_PATCH"

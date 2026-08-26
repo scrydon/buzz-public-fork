@@ -33,3 +33,31 @@ patches:
       - path: scripts/scrydon/upstream-report.sh
       - path: scripts/test-scrydon-upstream-foundation.sh
     conflict_history: []
+  - id: SCRYDON-0002
+    title: Generic relay provider contracts
+    category: extension-seam
+    status: active
+    owner: XavierGeerinck
+    rationale: >-
+      Keep identity, authorization, content admission, revocation, compliance, and
+      managed-agent integration behind small default-compatible contracts instead of
+      distributing downstream conditionals through upstream relay features.
+    upstream_pr: null
+    removal_condition: >-
+      Remove if upstream accepts equivalent stable provider contracts or Scrydon no
+      longer distributes the governed Buzz integration.
+    tests:
+      - cargo test -p buzz-provider
+      - cargo clippy -p buzz-provider --all-targets -- -D warnings
+    touched_paths:
+      - path: Cargo.toml
+      - path: Cargo.lock
+      - path: crates/buzz-provider/Cargo.toml
+      - path: crates/buzz-provider/src/bounded.rs
+      - path: crates/buzz-provider/src/contracts.rs
+      - path: crates/buzz-provider/src/defaults.rs
+      - path: crates/buzz-provider/src/error.rs
+      - path: crates/buzz-provider/src/lib.rs
+      - path: crates/buzz-provider/src/traits.rs
+      - path: crates/buzz-provider/tests/provider_contracts.rs
+    conflict_history: []
