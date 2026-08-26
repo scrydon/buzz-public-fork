@@ -11,6 +11,23 @@ import {
   KIND_STREAM_MESSAGE_EDIT,
 } from "@/shared/constants/kinds";
 import type { RelaySubscriptionFilter } from "@/shared/api/relayClientShared";
+import { getClientExtensionChannelTimelineKinds } from "@/shared/clientExtensions";
+
+function withClientExtensionKinds(baseKinds: readonly number[]): number[] {
+  return [
+    ...new Set([...baseKinds, ...getClientExtensionChannelTimelineKinds()]),
+  ];
+}
+
+/** Live channel kinds, including boot-time component extension declarations. */
+export function getChannelEventKinds(): number[] {
+  return withClientExtensionKinds(CHANNEL_EVENT_KINDS);
+}
+
+/** Visible history kinds, including boot-time component extension declarations. */
+export function getChannelTimelineContentKinds(): number[] {
+  return withClientExtensionKinds(CHANNEL_TIMELINE_CONTENT_KINDS);
+}
 
 // Auxiliary-event backfill: `#e` filters reference loaded message ids to pull
 // their reactions/edits/deletions. Chunk the ids so each REQ stays within
@@ -30,7 +47,7 @@ export function buildChannelFilter(
   until?: number,
 ): RelaySubscriptionFilter {
   const filter: RelaySubscriptionFilter = {
-    kinds: [...CHANNEL_EVENT_KINDS],
+    kinds: getChannelEventKinds(),
     "#h": [channelId],
     limit,
   };
@@ -77,7 +94,7 @@ export function buildChannelHistoryFilter(
   until?: number,
 ): RelaySubscriptionFilter {
   const filter: RelaySubscriptionFilter = {
-    kinds: [...CHANNEL_TIMELINE_CONTENT_KINDS],
+    kinds: getChannelTimelineContentKinds(),
     "#h": [channelId],
     limit,
   };
@@ -157,7 +174,7 @@ export function buildGlobalStreamFilter(
   limit: number,
 ): RelaySubscriptionFilter {
   return {
-    kinds: [...CHANNEL_EVENT_KINDS],
+    kinds: getChannelEventKinds(),
     limit,
   };
 }

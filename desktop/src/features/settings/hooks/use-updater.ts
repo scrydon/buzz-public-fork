@@ -2,6 +2,7 @@ import { useState, useRef, useCallback, useEffect } from "react";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { isAutoUpdateSupported } from "@/shared/api/tauri";
+import { hasClientCapability } from "@/shared/clientExtensions";
 
 export type UpdateStatus =
   | { state: "idle" }
@@ -52,6 +53,7 @@ function initialUpdateStatus(): UpdateStatus {
 }
 
 export function useUpdater() {
+  const updaterEnabled = hasClientCapability("desktopUpdater");
   const [status, setStatusState] = useState<UpdateStatus>(initialUpdateStatus);
   const statusRef = useRef<UpdateStatus>(initialUpdateStatus());
   const updateRef = useRef<Update | null>(null);
@@ -123,6 +125,10 @@ export function useUpdater() {
 
   const runUpdateCheck = useCallback(
     async ({ background }: { background: boolean }) => {
+      if (!updaterEnabled) {
+        if (!background) setStatus({ state: "unavailable" });
+        return;
+      }
       if (checkInFlightRef.current) {
         if (!background) {
           manualResultRequestedRef.current = true;
@@ -198,7 +204,7 @@ export function useUpdater() {
         checkInFlightRef.current = false;
       }
     },
-    [closeUpdate, downloadUpdate, setStatus],
+    [closeUpdate, downloadUpdate, setStatus, updaterEnabled],
   );
 
   const checkForUpdate = useCallback(async () => {
@@ -210,6 +216,7 @@ export function useUpdater() {
   }, [runUpdateCheck]);
 
   useEffect(() => {
+    if (!updaterEnabled) return;
     void checkForUpdateInBackground();
 
     const intervalId = window.setInterval(() => {
@@ -220,7 +227,7 @@ export function useUpdater() {
       window.clearInterval(intervalId);
       closeUpdate();
     };
-  }, [checkForUpdateInBackground, closeUpdate]);
+  }, [checkForUpdateInBackground, closeUpdate, updaterEnabled]);
 
   return {
     status,

@@ -1,5 +1,5 @@
 import * as React from "react";
-import { AtSign, Bot, ChevronRight, Users } from "lucide-react";
+import { AtSign, Bot, ChevronRight, Link2, Users } from "lucide-react";
 import { OtherSetupAgentMarker } from "@/features/agents/ui/OtherSetupAgentMarker";
 import { motion } from "motion/react";
 import type { TeamMentionMember } from "@/features/messages/lib/mentionCandidates";
@@ -18,13 +18,16 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/shared/ui/tooltip";
 import { safeNpub } from "@/shared/lib/nostrUtils";
 import { truncatePubkey } from "@/shared/lib/pubkey";
 import { getPlatformKeysById } from "@/shared/lib/keyboard-shortcuts";
+import type { ReferenceTarget } from "@/shared/clientExtensions";
 
 export type MentionSuggestion = {
   pubkey?: string;
   personaId?: string;
   teamId?: string;
   teamMembers?: TeamMentionMember[];
-  kind?: "identity" | "persona" | "team";
+  kind?: "identity" | "persona" | "team" | "reference";
+  reference?: ReferenceTarget;
+  insertText?: string;
   displayName: string;
   avatarUrl?: string | null;
   isAgent?: boolean;
@@ -32,6 +35,7 @@ export type MentionSuggestion = {
   notInChannel?: boolean;
   ownerLabel?: string | null;
   role?: string | null;
+  secondaryLabel?: string | null;
 };
 
 type MentionAutocompleteProps = {
@@ -244,6 +248,9 @@ export const MentionAutocomplete = React.memo(function MentionAutocomplete({
                 ? `persona-${suggestion.personaId}`
                 : null) ??
               (suggestion.teamId ? `team-${suggestion.teamId}` : null) ??
+              (suggestion.reference
+                ? `reference-${suggestion.reference.kind}-${suggestion.reference.id}`
+                : null) ??
               suggestion.displayName;
             const hasNameCollision =
               (nameCounts.get(suggestion.displayName.toLowerCase()) ?? 0) > 1;
@@ -262,6 +269,7 @@ export const MentionAutocomplete = React.memo(function MentionAutocomplete({
             const hasMetadataBeforeNpub = Boolean(
               suggestion.kind === "team" ||
                 suggestion.isAgent ||
+                suggestion.kind === "reference" ||
                 suggestion.role ||
                 ownerLabel ||
                 suggestion.notInChannel,
@@ -289,7 +297,7 @@ export const MentionAutocomplete = React.memo(function MentionAutocomplete({
                 key={suggestionKey}
               >
                 <button
-                  aria-label={`Mention ${suggestion.displayName}`}
+                  aria-label={`${suggestion.kind === "reference" ? "Insert" : "Mention"} ${suggestion.displayName}`}
                   className={cn(
                     "flex min-w-0 flex-1 items-center gap-2 rounded-lg px-3 py-1.5 text-left",
                     canAlwaysAddress && "pr-11",
@@ -304,6 +312,10 @@ export const MentionAutocomplete = React.memo(function MentionAutocomplete({
                   {suggestion.kind === "team" ? (
                     <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary">
                       <Users aria-hidden="true" className="h-4 w-4" />
+                    </span>
+                  ) : suggestion.kind === "reference" ? (
+                    <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary">
+                      <Link2 aria-hidden="true" className="h-4 w-4" />
                     </span>
                   ) : (
                     <UserAvatar
@@ -333,6 +345,12 @@ export const MentionAutocomplete = React.memo(function MentionAutocomplete({
                           <span className="inline-flex shrink-0 items-center gap-1">
                             <Users aria-hidden="true" className="h-3.5 w-3.5" />
                             team · {suggestion.teamMembers?.length ?? 0} agents
+                          </span>
+                        ) : suggestion.kind === "reference" ? (
+                          <span className="min-w-0 truncate">
+                            {suggestion.secondaryLabel ??
+                              suggestion.reference?.kind ??
+                              "resource"}
                           </span>
                         ) : suggestion.isAgent ? (
                           <span className="inline-flex shrink-0 items-center gap-1">

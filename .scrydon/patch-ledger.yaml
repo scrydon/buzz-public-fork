@@ -113,3 +113,67 @@ patches:
       - path: crates/buzz-relay/src/provider_runtime.rs
       - path: crates/buzz-relay/src/state.rs
     conflict_history: []
+  - id: SCRYDON-0004
+    title: Generic client provider and component extension contracts
+    category: extension-seam
+    status: active
+    owner: XavierGeerinck
+    rationale: >-
+      Keep browser and enterprise identity, relay transport, opaque resource
+      references, extension cards, product navigation, and native capability policy
+      behind boot-time contracts while retaining the stock Tauri implementation and
+      unknown-content fallback.
+    upstream_pr: null
+    removal_condition: >-
+      Remove if upstream accepts equivalent client provider, capability, reference,
+      and renderer registries, or if Scrydon no longer distributes the governed Buzz
+      integration.
+    tests:
+      - cargo test --manifest-path desktop/src-tauri/Cargo.toml -p buzz-desktop timeline_kinds
+      - pnpm --dir desktop typecheck
+      - pnpm --dir desktop test
+    touched_paths:
+      - path: desktop/src-tauri/src/commands/channel_window.rs
+      - path: desktop/src-tauri/src/commands/messages.rs
+      - path: desktop/src-tauri/src/commands/messages_tests.rs
+      - path: desktop/src-tauri/src/commands/mod.rs
+      - path: desktop/src-tauri/src/commands/timeline_kinds.rs
+      - path: desktop/src/app/navigation/useAppNavigation.ts
+      - path: desktop/src/app/useAppShellTrayMenu.tsx
+      - path: desktop/src/features/channels/useLiveChannelUpdates.ts
+      - path: desktop/src/features/huddle/HuddleContext.tsx
+      - path: desktop/src/features/messages/hooks.ts
+      - path: desktop/src/features/messages/lib/formatTimelineMessages.ts
+      - path: desktop/src/features/messages/lib/useMentions.ts
+      - path: desktop/src/features/messages/lib/referenceMentions.ts
+      - path: desktop/src/features/messages/lib/referenceMentions.test.mjs
+      - path: desktop/src/features/messages/ui/MentionAutocomplete.tsx
+      - path: desktop/src/features/messages/ui/MessageRow.tsx
+      - path: desktop/src/features/settings/hooks/use-updater.ts
+      - path: desktop/src/shared/api/readOnlyRelayClient.ts
+      - path: desktop/src/shared/api/channelWindow.ts
+      - path: desktop/src/shared/api/relayChannelFilters.ts
+      - path: desktop/src/shared/api/relayClientSession.ts
+      - path: desktop/src/shared/api/tauri.ts
+      - path: desktop/src/shared/api/tauriChannels.ts
+      - path: desktop/src/shared/api/tauriIdentity.ts
+      - path: desktop/src/shared/api/tauriMedia.ts
+      - path: desktop/src/shared/api/tauriInvoke.ts
+      - path: desktop/src/shared/clientExtensions/ClientCapabilityGate.tsx
+      - path: desktop/src/shared/clientExtensions/README.md
+      - path: desktop/src/shared/clientExtensions/clientEventKinds.test.mjs
+      - path: desktop/src/shared/clientExtensions/clientProviders.test.mjs
+      - path: desktop/src/shared/clientExtensions/componentRegistry.ts
+      - path: desktop/src/shared/clientExtensions/index.ts
+      - path: desktop/src/shared/clientExtensions/referenceValidation.ts
+      - path: desktop/src/shared/clientExtensions/registry.ts
+      - path: desktop/src/shared/clientExtensions/resolution.ts
+      - path: desktop/src/shared/clientExtensions/tauriDefaults.ts
+      - path: desktop/src/shared/clientExtensions/types.ts
+      - path: desktop/src/shared/clientExtensions/useReferenceSuggestions.ts
+      - path: desktop/src/shared/lib/mediaUrl.ts
+      - path: desktop/src/shared/ui/markdown.tsx
+      - path: desktop/src/shared/ui/markdown/componentMapCache.ts
+      - path: desktop/src/shared/ui/markdown/componentMapCache.test.mjs
+      - path: desktop/src/shared/ui/markdown/types.ts
+    conflict_history: []

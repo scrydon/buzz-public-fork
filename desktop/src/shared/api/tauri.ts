@@ -1,8 +1,4 @@
-import { invoke as tauriInvoke } from "@tauri-apps/api/core";
-import {
-  activateRateLimit,
-  parseRateLimitHint,
-} from "@/shared/api/relayRateLimitGate";
+import { invokeTauri } from "@/shared/api/tauriInvoke";
 import {
   fromRawInstallRuntimeResult,
   type RawInstallRuntimeResult,
@@ -40,10 +36,20 @@ import type {
   GitBashPrerequisite,
   RuntimeConfigSurface,
 } from "@/shared/api/types";
+import { getChannelTimelineContentKinds } from "@/shared/api/relayChannelFilters";
+import {
+  getClientProviders,
+  type ClientMediaDescriptor,
+} from "@/shared/clientExtensions";
 
 export * from "@/shared/api/tauriChannels";
 export { sendChannelMessage } from "@/shared/api/tauriMessages";
 export { getEventById, getEventsByIds } from "@/shared/api/tauriEvents";
+export {
+  applyTauriRateLimitIfNeeded,
+  invokeTauri,
+  TauriInvokeError,
+} from "@/shared/api/tauriInvoke";
 
 type RawPresenceLookup = Record<string, PresenceStatus>;
 
@@ -245,69 +251,6 @@ type RawSetCanvasResult = {
   event_id: string;
 };
 
-/** Error normalized from a rejected Tauri invocation with its wire payload. */
-export class TauriInvokeError extends Error {
-  readonly payload: unknown;
-
-  constructor(message: string, payload: unknown) {
-    super(message);
-    this.name = "TauriInvokeError";
-    this.payload = payload;
-  }
-}
-
-function toTauriError(error: unknown): Error {
-  if (error instanceof Error) {
-    return error;
-  }
-
-  if (typeof error === "string") {
-    return new TauriInvokeError(error, error);
-  }
-
-  if (
-    typeof error === "object" &&
-    error !== null &&
-    "message" in error &&
-    typeof error.message === "string"
-  ) {
-    return new TauriInvokeError(error.message, error);
-  }
-
-  try {
-    return new TauriInvokeError(JSON.stringify(error), error);
-  } catch {
-    return new TauriInvokeError("Unknown Tauri error", error);
-  }
-}
-
-/**
- * Inspect a Tauri error message and activate the shared rate-limit gate when
- * the Rust relay layer emitted an HTTP 429 response (`relay rate-limited:` prefix).
- *
- * Extracted so it can be unit-tested without mocking the Tauri invoke bridge.
- */
-export function applyTauriRateLimitIfNeeded(message: string): void {
-  if (message.startsWith("relay rate-limited:")) {
-    activateRateLimit(parseRateLimitHint(message));
-  }
-}
-
-export async function invokeTauri<T>(
-  command: string,
-  args?: Record<string, unknown>,
-): Promise<T> {
-  try {
-    return await tauriInvoke<T>(command, args);
-  } catch (error) {
-    const err = toTauriError(error);
-    // Rust emits `relay rate-limited:` for HTTP 429 responses. Activate the
-    // shared gate so the TS relay client backs off for the same window.
-    applyTauriRateLimitIfNeeded(err.message);
-    throw err;
-  }
-}
-
 export function fromRawFeedItem(item: RawFeedItem) {
   return {
     id: item.id,
@@ -365,11 +308,11 @@ export function isSharedIdentity(): Promise<boolean> {
 }
 
 export function getRelayWsUrl(): Promise<string> {
-  return invokeTauri<string>("get_relay_ws_url");
+  return getClientProviders().relay.getWsUrl();
 }
 
 export function getRelayHttpUrl(): Promise<string> {
-  return invokeTauri<string>("get_relay_http_url");
+  return getClientProviders().relay.getHttpUrl();
 }
 
 export async function addChannelMembers(
@@ -508,6 +451,7 @@ export async function getThreadReplies(
       channelId: channelId ?? null,
       limit: options?.limit ?? null,
       depthLimit: options?.depthLimit ?? null,
+      kinds: getChannelTimelineContentKinds(),
       cursor: options?.cursor
         ? {
             created_at: options.cursor.createdAt,
@@ -528,20 +472,7 @@ export async function getThreadReplies(
   };
 }
 
-export type BlobDescriptor = {
-  url: string;
-  sha256: string;
-  size: number;
-  type: string;
-  uploaded: number;
-  dim?: string;
-  blurhash?: string;
-  thumb?: string;
-  duration?: number;
-  image?: string;
-  /** Original filename captured client-side. */
-  filename?: string;
-};
+export type BlobDescriptor = ClientMediaDescriptor;
 
 export async function uploadMedia(
   filePath: string,
@@ -600,16 +531,14 @@ export async function signRelayEvent(input: {
   createdAt?: number;
   tags: string[][];
 }): Promise<RelayEvent> {
-  const eventJson = await invokeTauri<string>("sign_event", input);
-  return JSON.parse(eventJson) as RelayEvent;
+  return getClientProviders().identity.signEvent(input);
 }
 
 export async function createAuthEvent(input: {
   challenge: string;
   relayUrl: string;
 }): Promise<RelayEvent> {
-  const eventJson = await invokeTauri<string>("create_auth_event", input);
-  return JSON.parse(eventJson) as RelayEvent;
+  return getClientProviders().identity.createAuthEvent(input);
 }
 function fromRawRelayAgent(agent: RawRelayAgent): RelayAgent {
   return {

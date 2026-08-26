@@ -14,6 +14,7 @@ import {
   traverseHistory,
 } from "@/app/navigation/navigationGuard";
 import type { SearchHit } from "@/shared/api/types";
+import { getClientProviders } from "@/shared/clientExtensions";
 
 type NavigationBehavior = {
   force?: boolean;
@@ -44,6 +45,12 @@ export function useAppNavigation() {
     ) => {
       const nextLocation = router.buildLocation(next as never);
       const hasStateUpdate = next.state !== undefined;
+
+      if (
+        !getClientProviders().productShell.allowsRoute(nextLocation.pathname)
+      ) {
+        return false;
+      }
 
       if (
         location.href === nextLocation.href &&

@@ -1,5 +1,6 @@
 import { invokeTauri } from "@/shared/api/tauri";
 import type { Identity, IdentityStorage } from "@/shared/api/types";
+import { getClientProviders } from "@/shared/clientExtensions";
 
 type RawIdentity = {
   pubkey: string;
@@ -22,7 +23,7 @@ function fromRawIdentity(raw: RawIdentity): Identity {
 }
 
 export async function getIdentity(): Promise<Identity> {
-  return fromRawIdentity(await invokeTauri<RawIdentity>("get_identity"));
+  return getClientProviders().identity.getIdentity();
 }
 
 export async function getNsec(): Promise<string> {

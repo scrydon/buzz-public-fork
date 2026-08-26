@@ -39,6 +39,7 @@ import {
 import { resolveEventAuthorPubkey } from "@/shared/lib/authors";
 import { normalizePubkey } from "@/shared/lib/pubkey";
 import { channelRoleMap } from "@/shared/lib/rosterDerivations";
+import { isClientExtensionChannelTimelineKind } from "@/shared/clientExtensions";
 
 const EMPTY_ROLE_MAP: ReadonlyMap<string, string> = new Map();
 import { formatTime } from "@/features/messages/lib/dateFormatters";
@@ -61,7 +62,8 @@ export function isTimelineContentEvent(event: RelayEvent) {
     event.kind === KIND_JOB_RESULT ||
     event.kind === KIND_JOB_CANCEL ||
     event.kind === KIND_JOB_ERROR ||
-    event.kind === KIND_HUDDLE_STARTED
+    event.kind === KIND_HUDDLE_STARTED ||
+    isClientExtensionChannelTimelineKind(event.kind)
   );
 }
 

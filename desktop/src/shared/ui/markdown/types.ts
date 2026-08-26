@@ -4,6 +4,7 @@ import type { ParsedMessageLink } from "@/features/messages/lib/messageLink";
 import type { ParsedEntityLink } from "@/shared/lib/entityLink";
 import type { Channel } from "@/shared/api/types";
 import type { CustomEmoji } from "@/shared/lib/remarkCustomEmoji";
+import type { ReferenceContext } from "@/shared/clientExtensions";
 import type { VideoReviewContext } from "../VideoPlayer";
 
 export type ImetaEntry = {
@@ -52,6 +53,7 @@ export type MarkdownRuntime = {
    * validate that clone-URL rewrites point to the active relay only.
    */
   relayOrigin: string | null;
+  referenceContext?: Omit<ReferenceContext, "surface">;
   resolveChannelReferences?: boolean;
   /** Display name of the message author sharing an agent snapshot. */
   snapshotSharedBy?: string;
@@ -100,6 +102,8 @@ export type MarkdownProps = {
   /** Inline content prepended inside the first rendered prose paragraph. */
   leadingInlineContent?: React.ReactNode;
   onRemoveLinkPreviewsForEveryone?: () => Promise<void>;
+  /** Conversation scope supplied to authorization-aware resource cards. */
+  referenceContext?: Omit<ReferenceContext, "surface">;
   searchQuery?: string;
   /** Display name shown in shared-agent card metadata. */
   snapshotSharedBy?: string;

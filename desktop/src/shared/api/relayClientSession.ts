@@ -1,15 +1,17 @@
-import { Channel, invoke } from "@tauri-apps/api/core";
 import {
   createAuthEvent,
   getRelayWsUrl,
   signRelayEvent,
 } from "@/shared/api/tauri";
+import {
+  getClientProviders,
+  type RelayConnection,
+} from "@/shared/clientExtensions";
 import type { PresenceStatus, RelayEvent } from "@/shared/api/types";
 import {
   KIND_STREAM_MESSAGE,
   KIND_TYPING_INDICATOR,
   KIND_USER_STATUS,
-  CHANNEL_EVENT_KINDS,
   KIND_CHANNEL_THREAD_SUMMARY,
 } from "@/shared/constants/kinds";
 import {
@@ -28,6 +30,7 @@ import {
   buildChannelHistoryFilter,
   buildChannelMentionFilter,
   buildGlobalStreamFilter,
+  getChannelEventKinds,
 } from "@/shared/api/relayChannelFilters";
 import {
   clearClosedRetry,
@@ -70,7 +73,6 @@ import {
   STALL_CHECK_INTERVAL_MS,
   STALL_IDLE_TIMEOUT_MS,
 } from "@/shared/api/relayClientTimings";
-import { closeWebSocket } from "@/shared/api/relayWebSocketClose";
 import {
   armRelayAuthentication,
   AuthOkTracker,
@@ -80,7 +82,7 @@ import { createRelayInboundBuffer } from "@/shared/api/relayInboundBuffer";
 import { buildThreadReferenceTags } from "@/features/messages/lib/threading";
 
 export class RelayClient {
-  private wsId: number | null = null;
+  private connection: RelayConnection | null = null;
   private relayUrl: string | null = null;
   private connectPromise: Promise<void> | null = null;
   private reconnectTimeout: number | null = null;
@@ -95,7 +97,6 @@ export class RelayClient {
   private reconnectListeners = new Set<() => void>();
   private hasConnectedOnce = false;
   private notifyReconnectListeners = false;
-  private onMessageChannel: Channel<unknown> | null = null;
   private connectionGeneration = 0;
   private stabilityTimer: number | null = null;
   private visibleChannelId: string | null = null;
@@ -136,9 +137,9 @@ export class RelayClient {
     this.authOkTracker.reset();
     this.connectionStateEmitter.set("idle");
 
-    if (this.wsId !== null) {
-      void closeWebSocket(this.wsId, "community switch");
-      this.wsId = null;
+    if (this.connection !== null) {
+      void this.connection.close("community switch");
+      this.connection = null;
     }
 
     this.connectPromise = null;
@@ -173,7 +174,6 @@ export class RelayClient {
     this.eventBuffer = [];
     this.reconnectListeners.clear();
     this.connectionStateEmitter.clear();
-    this.onMessageChannel = null;
     this.reconnectDelayMs = RECONNECT_BASE_DELAY_MS;
   }
 
@@ -302,7 +302,7 @@ export class RelayClient {
     rootEventId?: string | null,
   ) {
     // Disconnected: not worth triggering a reconnect for ephemeral typing.
-    if (this.wsId === null) {
+    if (this.connection === null) {
       return;
     }
     const event = await signRelayEvent({
@@ -331,12 +331,12 @@ export class RelayClient {
     channelId: string,
     onEvent: (event: RelayEvent) => void,
   ) {
-    // 39005 rides only this window-store subscription — CHANNEL_EVENT_KINDS'
+    // 39005 rides only this window-store subscription — the channel kinds'
     // other consumers (unread tracking, cache merges) must never see
     // summary overlays.
     return this.subscribe(
       {
-        kinds: [...CHANNEL_EVENT_KINDS, KIND_CHANNEL_THREAD_SUMMARY],
+        kinds: [...getChannelEventKinds(), KIND_CHANNEL_THREAD_SUMMARY],
         "#h": [channelId],
         limit: 1000,
         since: Math.floor(Date.now() / 1_000),
@@ -495,7 +495,7 @@ export class RelayClient {
       return this.connectPromise;
     }
 
-    if (this.wsId !== null) {
+    if (this.connection !== null) {
       return;
     }
 
@@ -542,23 +542,19 @@ export class RelayClient {
           this.recoverFromSocketFailure(error, "Relay connection errored.");
       },
     );
-    this.onMessageChannel = new Channel<unknown>((delivery) =>
-      inbound.receive(delivery),
-    );
     try {
       if (!this.relayUrl) {
         this.relayUrl = await getRelayWsUrl();
       }
-      const wsId = await invoke<number>("plugin:websocket|connect", {
+      const connection = await getClientProviders().relay.connect({
         url: this.relayUrl,
-        onMessage: this.onMessageChannel,
-        config: {},
+        onMessage: (delivery) => inbound.receive(delivery),
       });
       if (generation !== this.connectionGeneration) {
-        void closeWebSocket(wsId, "stale connection attempt");
+        void connection.close("stale connection attempt");
         throw new Error("Relay connection attempt was superseded.");
       }
-      this.wsId = wsId;
+      this.connection = connection;
 
       const authentication = armRelayAuthentication(
         AUTH_TIMEOUT_MS,
@@ -650,17 +646,10 @@ export class RelayClient {
   }
 
   private async sendRaw(payload: unknown[]) {
-    if (this.wsId === null) {
+    if (this.connection === null) {
       throw new Error("Relay socket is not connected.");
     }
-
-    await invoke("plugin:websocket|send", {
-      id: this.wsId,
-      message: {
-        type: "Text",
-        data: JSON.stringify(payload),
-      },
-    });
+    await this.connection.send(payload);
   }
 
   private normalizeRelayError(error: unknown, fallbackMessage: string) {
@@ -700,7 +689,7 @@ export class RelayClient {
   }
 
   private async closeSubscription(subId: string) {
-    if (this.wsId === null) {
+    if (this.connection === null) {
       return;
     }
 
@@ -956,7 +945,7 @@ export class RelayClient {
       !shouldScheduleReconnect({
         terminal: this.terminal,
         hasPendingReconnect: this.reconnectTimeout !== null,
-        hasLiveSocket: this.wsId !== null,
+        hasLiveSocket: this.connection !== null,
         keepAliveRequested: this.keepAliveRequested,
         hasLiveSubscriptions: this.hasLiveSubscriptions(),
       })
@@ -1012,7 +1001,6 @@ export class RelayClient {
       reconnect?: boolean;
     },
   ) {
-    this.onMessageChannel = null;
     this.stallWatchdog.stop();
     this.connectionGeneration++;
     if (this.stabilityTimer !== null) {
@@ -1048,11 +1036,10 @@ export class RelayClient {
       this.reconnectWaiters.settle(error);
     }
 
-    if (this.wsId !== null) {
-      void closeWebSocket(this.wsId, "connection reset");
+    if (this.connection !== null) {
+      void this.connection.close("connection reset");
     }
-
-    this.wsId = null;
+    this.connection = null;
 
     if (this.authRequest) {
       window.clearTimeout(this.authRequest.timeout);

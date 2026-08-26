@@ -10,6 +10,7 @@ import type {
   SetChannelTopicInput,
   UpdateChannelInput,
 } from "@/shared/api/types";
+import { getChannelTimelineContentKinds } from "@/shared/api/relayChannelFilters";
 import { invokeTauri } from "@/shared/api/tauri";
 
 export type RawChannel = {
@@ -269,6 +270,7 @@ export async function getChannelMessagesBefore(
       before: cursor.createdAt,
       beforeId: cursor.eventId,
       limit: limit ?? null,
+      kinds: getChannelTimelineContentKinds(),
     },
   );
 

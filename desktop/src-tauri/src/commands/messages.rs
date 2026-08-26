@@ -8,6 +8,7 @@ use forum::{
 };
 pub use forum::{get_forum_posts, get_forum_thread};
 
+use super::timeline_kinds::resolve_timeline_kinds;
 use crate::{
     app_state::AppState,
     events,
@@ -24,27 +25,6 @@ use crate::{
 };
 
 // ── Reads (pure-nostr) ──────────────────────────────────────────────────────
-
-/// Timeline content kinds — the message/channel-event kinds that make up a
-/// channel timeline and a thread's replies. Used to build relay `/query`
-/// filters for the keyset readers below. None of these are in
-/// `P_GATED_KINDS`, so a filter carrying them clears the bridge p-gate
-/// (`p_gated_filters_authorized`) without a `#p` tag — load-bearing for the
-/// thread-subtree read, whose relay routing keys off `#e`+`depth_limit` (not
-/// kind) but still passes through the p-gate before it runs.
-const TIMELINE_KINDS: [u32; 11] = [
-    9,
-    40002,
-    40008,
-    40099,
-    43001,
-    43002,
-    43003,
-    43004,
-    43005,
-    43006,
-    buzz_core_pkg::kind::KIND_HUDDLE_STARTED,
-];
 
 #[tauri::command]
 pub async fn get_feed(
@@ -248,15 +228,18 @@ pub async fn get_thread_replies(
     limit: Option<u32>,
     depth_limit: Option<u32>,
     cursor: Option<crate::models::ThreadCursor>,
+    kinds: Option<Vec<u32>>,
     state: State<'_, AppState>,
 ) -> Result<ThreadRepliesResponse, String> {
     let cap = limit.unwrap_or(200).min(500);
+    let kinds = resolve_timeline_kinds(kinds)?;
     let filter = build_thread_replies_filter(
         &root_event_id,
         channel_id.as_deref(),
         depth_limit.unwrap_or(64),
         cap,
         cursor.as_ref(),
+        &kinds,
     );
 
     let events = query_relay(&state, &[serde_json::Value::Object(filter)]).await?;
@@ -266,7 +249,7 @@ pub async fn get_thread_replies(
     // it, tiebroken by event_id so same-second replies are not skipped).
     let reply_events: Vec<_> = events
         .iter()
-        .filter(|event| TIMELINE_KINDS.contains(&(event.kind.as_u16() as u32)))
+        .filter(|event| kinds.contains(&(event.kind.as_u16() as u32)))
         .collect();
     let next_cursor = if reply_events.len() as u32 >= cap {
         reply_events.last().map(|ev| crate::models::ThreadCursor {
@@ -297,10 +280,11 @@ fn build_thread_replies_filter(
     depth_limit: u32,
     cap: u32,
     cursor: Option<&crate::models::ThreadCursor>,
+    kinds: &[u32],
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut filter = serde_json::Map::new();
     filter.insert("#e".to_string(), serde_json::json!([root_event_id]));
-    filter.insert("kinds".to_string(), serde_json::json!(TIMELINE_KINDS));
+    filter.insert("kinds".to_string(), serde_json::json!(kinds));
     // depth_limit is what activates the thread-subtree bridge path; the caller
     // defaults it to a deep-but-bounded value so nested replies aren't dropped.
     filter.insert("depth_limit".to_string(), serde_json::json!(depth_limit));
@@ -328,13 +312,14 @@ fn build_channel_messages_before_filter(
     before: i64,
     before_id: Option<&str>,
     cap: u32,
+    kinds: &[u32],
 ) -> serde_json::Map<String, serde_json::Value> {
     // Timeline content kinds — mirror the WS history filter so the keyset page
     // and the WS page select the same rows. Top-level filtering is enforced by
     // the relay's thread_metadata join for this channel scope.
     let mut filter = serde_json::Map::new();
     filter.insert("#h".to_string(), serde_json::json!([channel_id]));
-    filter.insert("kinds".to_string(), serde_json::json!(TIMELINE_KINDS));
+    filter.insert("kinds".to_string(), serde_json::json!(kinds));
     filter.insert("until".to_string(), serde_json::json!(before));
     filter.insert("limit".to_string(), serde_json::json!(cap));
     // `before_id` is the bridge extension field for the composite tiebreak
@@ -366,11 +351,18 @@ pub async fn get_channel_messages_before(
     before: i64,
     before_id: Option<String>,
     limit: Option<u32>,
+    kinds: Option<Vec<u32>>,
     state: State<'_, AppState>,
 ) -> Result<crate::models::ChannelMessagesPageResponse, String> {
     let cap = limit.unwrap_or(200).min(500);
-    let filter =
-        build_channel_messages_before_filter(&channel_id, before, before_id.as_deref(), cap);
+    let kinds = resolve_timeline_kinds(kinds)?;
+    let filter = build_channel_messages_before_filter(
+        &channel_id,
+        before,
+        before_id.as_deref(),
+        cap,
+        &kinds,
+    );
 
     let events = query_relay(&state, &[serde_json::Value::Object(filter)]).await?;
 

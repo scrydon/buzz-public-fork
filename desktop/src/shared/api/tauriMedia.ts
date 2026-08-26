@@ -1,16 +1,6 @@
-import { invoke as invokeTauriRaw, isTauri } from "@tauri-apps/api/core";
+import { isTauri } from "@tauri-apps/api/core";
 import { type BlobDescriptor, invokeTauri } from "./tauri";
-
-function encodeRawIpcHeader(value: string): string {
-  const bytes = new TextEncoder().encode(value);
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return window
-    .btoa(binary)
-    .replaceAll("+", "-")
-    .replaceAll("/", "_")
-    .replace(/=+$/, "");
-}
+import { getClientProviders } from "@/shared/clientExtensions";
 
 /** Transfer a browser File to Rust as a raw IPC body, avoiding JSON expansion. */
 export async function uploadMediaFile(
@@ -19,19 +9,11 @@ export async function uploadMediaFile(
   signal?: AbortSignal,
   onDispatch?: () => void,
 ): Promise<BlobDescriptor> {
-  const headers: Record<string, string> = {
-    "x-buzz-filename": encodeRawIpcHeader(file.name),
-  };
-  if (progressId) {
-    headers["x-buzz-progress-id"] = encodeRawIpcHeader(progressId);
-  }
-
-  if (signal?.aborted) throw new Error("upload cancelled");
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  if (signal?.aborted) throw new Error("upload cancelled");
-  onDispatch?.();
-  return invokeTauriRaw<BlobDescriptor>("upload_media_bytes_raw", bytes, {
-    headers,
+  return getClientProviders().relay.uploadMediaFile({
+    file,
+    progressId,
+    signal,
+    onDispatch,
   });
 }
 

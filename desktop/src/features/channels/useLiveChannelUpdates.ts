@@ -11,10 +11,8 @@ import {
 } from "@/features/messages/lib/threading";
 import { shouldNotifyForEvent } from "@/features/notifications/lib/shouldNotify";
 import { relayClient } from "@/shared/api/relayClient";
-import {
-  CHANNEL_EVENT_KINDS,
-  CHANNEL_MESSAGE_EVENT_KINDS,
-} from "@/shared/constants/kinds";
+import { getChannelEventKinds } from "@/shared/api/relayChannelFilters";
+import { CHANNEL_MESSAGE_EVENT_KINDS } from "@/shared/constants/kinds";
 import type { Channel, RelayEvent } from "@/shared/api/types";
 import {
   createTrailingDebounce,
@@ -392,7 +390,7 @@ export function useLiveChannelUpdates(
           try {
             const dispose = await relayClient.subscribeLive(
               {
-                kinds: [...CHANNEL_EVENT_KINDS],
+                kinds: getChannelEventKinds(),
                 "#h": [channelId],
                 limit: 1000,
                 since: Math.floor(Date.now() / 1_000),

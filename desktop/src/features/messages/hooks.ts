@@ -79,6 +79,7 @@ import {
   KIND_STREAM_MESSAGE,
   KIND_SYSTEM_MESSAGE,
 } from "@/shared/constants/kinds";
+import { isClientExtensionChannelTimelineKind } from "@/shared/clientExtensions";
 
 type MessageQueryContext = {
   optimisticId: string;
@@ -339,7 +340,9 @@ export function useChannelSubscription(channel: Channel | null) {
       if (next !== current) queryClient.setQueryData(windowKey, next);
       return;
     }
-    const isTimelineRow = CHANNEL_TIMELINE_KINDS.has(event.kind);
+    const isTimelineRow =
+      CHANNEL_TIMELINE_KINDS.has(event.kind) ||
+      isClientExtensionChannelTimelineKind(event.kind);
     const threadReference = isTimelineRow
       ? getThreadReference(event.tags)
       : null;

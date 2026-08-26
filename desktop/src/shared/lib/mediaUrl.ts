@@ -15,7 +15,7 @@
  * (the Buzz relay), resulting in 404s.
  */
 
-import { invoke } from "@tauri-apps/api/core";
+import { getClientProviders } from "@/shared/clientExtensions";
 
 // Matches: https://anything.com/media/{64-hex}.{ext}
 // Also matches thumbnails: /media/{64-hex}.thumb.jpg
@@ -185,27 +185,22 @@ async function fetchProxyPort(): Promise<number | null> {
   // previous community can neither keep spinning nor cache its stale port
   // after a reset.
   const generation = cacheGeneration;
+  const relay = getClientProviders().relay;
   const deadline = Date.now() + POLL_TIMEOUT_MS;
   while (Date.now() < deadline && generation === cacheGeneration) {
     if (!cachedRelayOrigin) {
       const publishRelayOrigin = beginRelayOriginFetch();
       try {
-        const url = await withDeadline(
-          invoke<string>("get_relay_http_url"),
-          deadline,
-        );
+        const url = await withDeadline(relay.getHttpUrl(), deadline);
         if (url !== null) publishRelayOrigin(canonicalOrigin(url));
       } catch {
         // invoke failed (e.g. Tauri IPC not ready yet) — keep retrying
       }
     }
 
-    if (!cachedPort) {
+    if (!cachedPort && relay.getMediaProxyPort) {
       try {
-        const port = await withDeadline(
-          invoke<number>("get_media_proxy_port"),
-          deadline,
-        );
+        const port = await withDeadline(relay.getMediaProxyPort(), deadline);
         if (port !== null && port > 0 && generation === cacheGeneration) {
           if (cachedPort !== port) {
             cachedPort = port;
@@ -224,7 +219,9 @@ async function fetchProxyPort(): Promise<number | null> {
     // once the port is cached). Each invoke is bounded by the remaining
     // deadline (`withDeadline`) so a never-settling IPC call can't hang the
     // loop; every late origin result is generation-guarded.
-    if (cachedPort && cachedRelayOrigin) return cachedPort;
+    if (cachedRelayOrigin && (cachedPort || !relay.getMediaProxyPort)) {
+      return cachedPort;
+    }
 
     await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
   }
@@ -312,6 +309,10 @@ export function mediaProxyUrl(port: number, mediaPath: string): string {
 export function rewriteRelayUrl(url: string): string {
   const m = RELAY_MEDIA_RE.exec(url);
   if (!m) return url;
+
+  // Browser transports fetch governed media directly and intentionally omit
+  // the native loopback proxy capability.
+  if (!getClientProviders().relay.getMediaProxyPort) return url;
 
   // Only proxy URLs that belong to our relay. External Blossom URLs
   // (different origin) pass through unchanged — they work fine via WKWebView.

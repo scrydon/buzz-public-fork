@@ -2,6 +2,7 @@ import type { Channel } from "@/shared/api/types";
 import { isMacPlatform } from "@/shared/lib/platform";
 
 import { useTrayMenu } from "@/app/useTrayMenu";
+import { hasClientCapability } from "@/shared/clientExtensions";
 
 /** Keeps the ticking native tray menu outside AppShell's render cycle. */
 export function AppShellTrayMenu({
@@ -13,7 +14,7 @@ export function AppShellTrayMenu({
   goChannel: (channelId: string) => Promise<unknown>;
   openCreateChannel: () => void;
 }) {
-  if (!isMacPlatform()) return null;
+  if (!isMacPlatform() || !hasClientCapability("systemTray")) return null;
   return (
     <MacAppShellTrayMenu
       channels={channels}

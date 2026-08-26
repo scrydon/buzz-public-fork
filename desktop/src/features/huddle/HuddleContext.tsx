@@ -13,6 +13,7 @@ import {
 import { useHuddleSpeakerActivity } from "./lib/useHuddleSpeakerActivity";
 import { useMicLevelAnalyser } from "./lib/useMicLevelAnalyser";
 import { useTtsSubscription } from "./lib/useTtsSubscription";
+import { getIdentity } from "@/shared/api/tauriIdentity";
 import type {
   HuddleContextValue,
   HuddleLevelsValue,
@@ -556,7 +557,7 @@ export function HuddleProvider({
       // Fetch self pubkey once for TTS filtering
       if (!selfPubkeyRef.current) {
         try {
-          const identity = await invoke<{ pubkey: string }>("get_identity");
+          const identity = await getIdentity();
           selfPubkeyRef.current = identity.pubkey;
         } catch {
           /* best-effort */

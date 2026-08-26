@@ -23,7 +23,6 @@ import {
   isAgentMentionChannelType,
   rememberSelectedAgentPubkeys,
   shouldHideAgentFromMentions,
-  uniqueAutocompleteLabels,
 } from "@/features/agents/lib/agentAutocompleteEligibility";
 import {
   useInfiniteUserSearchQuery,
@@ -53,6 +52,7 @@ import {
 } from "./useMentionSelection";
 import { rankMentionCandidates } from "./mentionRanking";
 import { mapMentionCandidateToSuggestion } from "./mentionSuggestionMapping";
+import { MENTION_LIMIT, useResourceRefs } from "./referenceMentions";
 import {
   appendUniqueName,
   buildTeamMentionCandidates,
@@ -63,8 +63,7 @@ import {
   type MentionCandidate,
   mentionCandidateLabel,
 } from "./mentionCandidates";
-const MENTION_DEBOUNCE_MS = 120,
-  MENTION_SUGGESTION_LIMIT = 50;
+const MENTION_DEBOUNCE_MS = 120;
 type UseMentionsOptions = {
   channelType?: ChannelType | null;
   recentMentionPubkeys?: readonly string[];
@@ -92,6 +91,7 @@ export function useMentions(
   const personaMentionMapRef = React.useRef<Map<string, string>>(new Map());
   const previousSuggestionsRef = React.useRef<MentionSuggestion[]>([]);
   const mentionSearchQuery = mentionQuery?.trim() ?? "";
+  const refs = useResourceRefs(mentionQuery, channelId, options?.channelType);
   const canSearchGlobalPeople = mentionSearchQuery.length > 0;
   const identityQuery = useIdentityQuery();
   const currentPubkey = identityQuery.data?.pubkey
@@ -119,7 +119,7 @@ export function useMentions(
   const userSearchQuery = useInfiniteUserSearchQuery(mentionQuery ?? "", {
     allowEmpty: true,
     enabled: canSearchGlobalUsers && mentionQuery !== null,
-    limit: MENTION_SUGGESTION_LIMIT,
+    limit: MENTION_LIMIT,
   });
   const userSearchResults = React.useMemo(
     () => userSearchQuery.data?.pages.flatMap((page) => page.users) ?? [],
@@ -469,8 +469,8 @@ export function useMentions(
     enabled: ownerPubkeys.length > 0,
   });
   const searchableNames = React.useMemo(
-    () => uniqueAutocompleteLabels(mentionCandidatesWithTeams),
-    [mentionCandidatesWithTeams],
+    () => refs.names(mentionCandidatesWithTeams),
+    [mentionCandidatesWithTeams, refs],
   );
   const highlightNames = React.useMemo<string[]>(() => {
     const names: string[] = [];
@@ -527,7 +527,7 @@ export function useMentions(
       mentionQuery,
       activePersonaIds,
     )
-      .slice(0, MENTION_SUGGESTION_LIMIT)
+      .slice(0, MENTION_LIMIT)
       .map(({ candidate, label }) =>
         mapMentionCandidateToSuggestion({
           agentProvenanceReady: agentDirectoriesReady,
@@ -568,9 +568,8 @@ export function useMentions(
     if (mentionQuery === null) {
       return [];
     }
-    if (matchingSuggestions.length > 0) {
-      return matchingSuggestions;
-    }
+    const merged = refs.merge(matchingSuggestions);
+    if (merged.length > 0) return merged;
     if (userSearchQuery.isFetching) {
       return filterCachedAgentSuggestions(
         previousSuggestionsRef.current,
@@ -582,6 +581,7 @@ export function useMentions(
     matchingSuggestions,
     mentionCandidatesWithTeams,
     mentionQuery,
+    refs,
     userSearchQuery.isFetching,
   ]);
   React.useEffect(() => {
@@ -608,12 +608,15 @@ export function useMentions(
       const displayName = suggestion.displayName;
       const teamMembers =
         suggestion.kind === "team" ? suggestion.teamMembers : null;
-      const insertText = teamMembers
-        ? formatTeamMention(displayName, teamMembers)
-        : `@${displayName} `;
+      const insertText =
+        suggestion.insertText ??
+        (teamMembers
+          ? formatTeamMention(displayName, teamMembers)
+          : `@${displayName} `);
       const mentions = mentionMapRef.current;
       const personaMentions = personaMentionMapRef.current;
-      const selectedMentions = teamMembers ?? [suggestion];
+      const selectedMentions =
+        suggestion.kind === "reference" ? [] : (teamMembers ?? [suggestion]);
       for (const selected of selectedMentions) {
         if (selected.kind === "persona" && selected.personaId) {
           personaMentions.set(selected.displayName, selected.personaId);

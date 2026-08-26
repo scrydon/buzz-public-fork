@@ -21,6 +21,7 @@ import { parseEntityLink } from "@/shared/lib/entityLink";
 import { parseSupportedLinkPreview } from "@/shared/lib/linkPreview";
 import { rewriteRelayUrl } from "@/shared/lib/mediaUrl";
 import { useRelayOrigin } from "@/shared/lib/useRelayOrigin";
+import { renderReferenceExtension } from "@/shared/clientExtensions";
 import { AttachmentGroup } from "@/shared/ui/attachment";
 import { ConfigNudgeCard } from "@/shared/ui/config-nudge-attachment";
 import { InlineChip } from "@/shared/ui/InlineChip";
@@ -120,6 +121,7 @@ import {
 import { AgentSnapshotCard } from "./markdown/AgentSnapshotCard";
 import { resolveFileCard, resolveSnapshotCard } from "./markdownFileCard";
 import type { MarkdownProps, MarkdownRuntime } from "./markdown/types";
+import { createMarkdownComponentMapCache } from "./markdown/componentMapCache";
 import { SpoilerInline } from "./markdown/SpoilerInline";
 import {
   imageReserveStyle,
@@ -1249,10 +1251,20 @@ export function createMarkdownComponents(
       onOpenEntityLink,
       onOpenMessageLink,
       onImportSnapshotFromUrl,
+      referenceContext,
       relayOrigin,
       resolveChannelReferences,
       snapshotSharedBy,
     } = useMarkdownRuntime();
+    if (href) {
+      const extension = renderReferenceExtension(
+        href,
+        children,
+        interactive,
+        referenceContext,
+      );
+      if (extension) return extension;
+    }
     if (!interactive) {
       return <span className="font-medium text-current">{children}</span>;
     }
@@ -1302,7 +1314,6 @@ export function createMarkdownComponents(
       );
     }
 
-    // Keep Buzz channel/message navigation in-app.
     if (href) {
       if (parseChannelLink(href).ok) {
         return (
@@ -1344,12 +1355,10 @@ export function createMarkdownComponents(
           </AuthoredDeepLinkAnchor>
         );
       }
-      // Malformed message deep links fall through to external handling.
     }
 
-    // `buzz://pr|issue|repo|project?…` entity links navigate in-app;
-    // malformed ones fall through to the default anchor. The provider-backed
-    // component keeps metadata tooltips available for both raw chips and
+    // Buzz entity links navigate in-app; malformed links use the default anchor.
+    // The provider keeps metadata tooltips available for both raw chips and
     // authored Markdown labels.
     if (href) {
       const entityAnchor = React.createElement(
@@ -1682,40 +1691,9 @@ export function createMarkdownComponents(
   } as Components;
 }
 
-/**
- * The component map only varies by the four boolean render flags, so at most
- * sixteen instances ever exist. Module-stable maps mean cached markdown
- * element trees (see ./markdown/nodeCache.ts) never embed per-mount closures.
- */
-const MARKDOWN_COMPONENT_SCHEMA_VERSION = "8";
-const markdownComponentsByVariant = new Map<string, MarkdownComponentSet>();
-
-type MarkdownComponentSet = { components: Components; variant: string };
-
-/**
- * Returns the component map together with the `variant` token that fully
- * identifies it. The token doubles as the variant segment of the parse-cache
- * key (see nodeCache.ts), so the map partitioning and the key partitioning
- * come from one place and cannot drift apart: a new render flag added here
- * automatically partitions the cache too.
- */
-function getMarkdownComponents(
-  interactive: boolean,
-  leadingInlineContent: boolean,
-  mediaInset: boolean,
-  blockCode: boolean,
-): MarkdownComponentSet {
-  const variant = `${MARKDOWN_COMPONENT_SCHEMA_VERSION}:${interactive ? "i" : ""}${leadingInlineContent ? "l" : ""}${mediaInset ? "m" : ""}${blockCode ? "c" : ""}`;
-  let entry = markdownComponentsByVariant.get(variant);
-  if (!entry) {
-    entry = {
-      components: createMarkdownComponents(interactive, mediaInset, blockCode),
-      variant,
-    };
-    markdownComponentsByVariant.set(variant, entry);
-  }
-  return entry;
-}
+const getMarkdownComponents = createMarkdownComponentMapCache(
+  createMarkdownComponents,
+);
 
 function MarkdownInner({
   channelNames,
@@ -1734,6 +1712,7 @@ function MarkdownInner({
   linkPreviewsSuppressed = false,
   linkPreviewTags,
   onRemoveLinkPreviewsForEveryone,
+  referenceContext,
   mentionNames,
   mentionPubkeysByName,
   searchQuery,
@@ -1784,6 +1763,7 @@ function MarkdownInner({
       onOpenChannel,
       onOpenEntityLink,
       onOpenMessageLink,
+      referenceContext,
       relayOrigin,
       resolveChannelReferences: true,
       snapshotSharedBy,
@@ -1805,6 +1785,7 @@ function MarkdownInner({
       onOpenChannel,
       onOpenEntityLink,
       onOpenMessageLink,
+      referenceContext,
       relayOrigin,
       snapshotSharedBy,
       goAgents,
