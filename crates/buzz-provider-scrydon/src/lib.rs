@@ -10,6 +10,7 @@ mod client;
 mod config;
 mod context;
 mod mapping;
+mod outbox;
 mod providers;
 mod revocation;
 mod wire;
@@ -18,4 +19,5 @@ mod wire;
 mod tests;
 
 pub use config::{ScrydonConfigError, ScrydonProviderConfig, ScrydonTenantMapping};
+pub use outbox::{ScrydonEvidenceOutbox, EVIDENCE_OUTBOX_MIGRATION_SQL};
 pub use providers::provider_set;

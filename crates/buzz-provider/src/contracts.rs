@@ -566,6 +566,8 @@ pub enum DecisionEffect {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComplianceRecord {
+    /// Stable idempotency key retained across retries of the same local outcome.
+    pub outcome_id: Uuid,
     /// Server-derived request context.
     pub context: RequestContext,
     /// Bound principal and authority reference used for fresh evidence validation.
@@ -588,6 +590,18 @@ pub struct ComplianceRecord {
     pub event_id: Option<[u8; 32]>,
     /// Stable bounded local outcome code.
     pub outcome_code: OutcomeCode,
+    /// Authoritative classification snapshot retained for accepted-event evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classification: Option<ClassificationContext>,
+    /// Digest of the authorized resource projection retained at admission time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_projection_digest: Option<[u8; 32]>,
+    /// Bounded classification labels returned by exact-content admission.
+    #[serde(default)]
+    pub classifications: BoundedVec<Classification, MAX_CLASSIFICATIONS>,
+    /// Digest of the upstream Agentic projection for managed-agent output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_agent_projection_digest: Option<[u8; 32]>,
 }
 
 /// Accepted event and managed-agent targets offered to the dispatch provider.

@@ -6,6 +6,7 @@ mod admission;
 mod build_info;
 mod provider_gate;
 pub mod provider_runtime;
+pub mod scrydon_evidence;
 
 /// REST API route handlers.
 pub mod api;

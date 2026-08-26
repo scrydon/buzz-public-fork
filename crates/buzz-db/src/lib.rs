@@ -825,6 +825,23 @@ impl Db {
         self.read_pool.is_some()
     }
 
+    /// Clones the writer pool for an isolated, consistency-critical extension store.
+    ///
+    /// Optional adapters must never use the lag-tolerant read pool for claims,
+    /// leases, or transactional evidence. The returned pool is Arc-backed and
+    /// shares the configured writer connection budget.
+    pub fn extension_writer_pool(&self) -> PgPool {
+        self.pool.clone()
+    }
+
+    /// Applies one static, additive extension migration under the core schema lock.
+    pub async fn run_additive_extension_migration(
+        &self,
+        migration_sql: &'static str,
+    ) -> Result<()> {
+        migration::run_additive_extension_migration(&self.pool, migration_sql).await
+    }
+
     /// Open a reader request transaction and complete the connection-local
     /// half of the fence proof: `BEGIN ISOLATION LEVEL REPEATABLE READ, READ
     /// ONLY`, then observe the heartbeat token/epoch as the transaction's

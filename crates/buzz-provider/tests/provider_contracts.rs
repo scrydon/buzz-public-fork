@@ -159,6 +159,7 @@ async fn stock_provider_set_preserves_default_behavior() {
     providers
         .compliance
         .record(&ComplianceRecord {
+            outcome_id: Uuid::new_v4(),
             context: context.clone(),
             principal: principal.clone(),
             operation: Operation::EventWrite,
@@ -170,6 +171,10 @@ async fn stock_provider_set_preserves_default_behavior() {
             agent_decision_id: None,
             event_id: Some(signed_event.id.to_bytes()),
             outcome_code: value("stored"),
+            classification: None,
+            resource_projection_digest: None,
+            classifications: BoundedVec::default(),
+            source_agent_projection_digest: None,
         })
         .await
         .unwrap();
@@ -382,6 +387,7 @@ async fn provider_set_dispatches_every_seam_to_replacements() {
     providers
         .compliance
         .record(&ComplianceRecord {
+            outcome_id: Uuid::new_v4(),
             context: context.clone(),
             principal: principal.clone(),
             operation: Operation::EventWrite,
@@ -393,6 +399,10 @@ async fn provider_set_dispatches_every_seam_to_replacements() {
             agent_decision_id: None,
             event_id: Some(signed_event.id.to_bytes()),
             outcome_code: value("dlp_denied"),
+            classification: None,
+            resource_projection_digest: None,
+            classifications: BoundedVec::default(),
+            source_agent_projection_digest: None,
         })
         .await
         .unwrap();

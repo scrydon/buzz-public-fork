@@ -231,6 +231,7 @@ pub(crate) fn provider_event_commit_hook(
     Some(ProviderEventCommitHook {
         committer,
         evidence: AcceptedEventEvidence {
+            outcome_id: Uuid::new_v4(),
             context: context.clone(),
             principal: principal.clone(),
             resource: resource.clone(),
@@ -880,6 +881,7 @@ pub(crate) async fn record_outcome(
         .providers
         .compliance
         .record(&ComplianceRecord {
+            outcome_id: Uuid::new_v4(),
             context,
             principal,
             operation,
@@ -891,6 +893,10 @@ pub(crate) async fn record_outcome(
             agent_decision_id: decisions.agent,
             event_id,
             outcome_code,
+            classification: None,
+            resource_projection_digest: None,
+            classifications: BoundedVec::default(),
+            source_agent_projection_digest: None,
         })
         .await?;
     Ok(())

@@ -520,7 +520,7 @@ impl ComplianceRecorder for ScrydonProvider {
         if record.context.observed_at_unix_ms < 0 || !stable_code(record.outcome_code.as_str()) {
             return Err(ProviderError::InvalidResponse);
         }
-        let outcome_id = Uuid::new_v4();
+        let outcome_id = record.outcome_id;
         let context = self.contexts.protected(
             &record.context,
             &record.principal,

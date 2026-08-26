@@ -225,6 +225,19 @@ async fn main() -> anyhow::Result<()> {
         info!("Skipping database migrations because BUZZ_AUTO_MIGRATE is not enabled");
     }
 
+    let scrydon_evidence = match scrydon_providers.as_ref() {
+        Some(providers) => Some(
+            buzz_relay::scrydon_evidence::ScrydonEvidenceRuntime::prepare(
+                &db,
+                providers,
+                auto_migrate,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("Scrydon evidence outbox startup failed: {error}"))?,
+        ),
+        None => None,
+    };
+
     if let Err(e) = db.ensure_future_partitions(3).await {
         error!("Failed to ensure partitions: {e}");
     }
@@ -474,10 +487,17 @@ async fn main() -> anyhow::Result<()> {
         Some(providers) => app_state.with_providers(providers),
         None => app_state,
     };
+    let app_state = match scrydon_evidence.as_ref() {
+        Some(evidence) => app_state.with_accepted_event_committer(evidence.committer()),
+        None => app_state,
+    };
     let state = Arc::new(app_state);
     tokio::spawn(buzz_relay::provider_runtime::run_revocation_worker(
         Arc::clone(&state),
     ));
+    if let Some(evidence) = scrydon_evidence {
+        tokio::spawn(evidence.run(Arc::clone(&state.shutting_down)));
+    }
 
     // Inter-relay mesh (BUZZ_MESH seam). `boot_mesh` returns None when the
     // kill switch is off — nothing is bound, published, or spawned, so the

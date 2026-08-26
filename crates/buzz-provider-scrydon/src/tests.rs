@@ -301,9 +301,11 @@ async fn invokes_the_exact_scrydon_contract_without_leaking_the_assertion() {
         })
         .await
         .expect("revocation check");
+    let outcome_id = Uuid::new_v4();
     providers
         .compliance
         .record(&ComplianceRecord {
+            outcome_id,
             context,
             principal,
             operation: Operation::EventWrite,
@@ -316,6 +318,10 @@ async fn invokes_the_exact_scrydon_contract_without_leaking_the_assertion() {
             event_id: Some(event.id.to_bytes()),
             outcome_code: buzz_provider::OutcomeCode::new("content_admitted")
                 .expect("outcome code"),
+            classification: None,
+            resource_projection_digest: None,
+            classifications: BoundedVec::default(),
+            source_agent_projection_digest: None,
         })
         .await
         .expect("outcome append");
@@ -354,6 +360,14 @@ async fn invokes_the_exact_scrydon_contract_without_leaking_the_assertion() {
     assert_eq!(
         captures[2].body["input"]["classification"]["audience"],
         "channel"
+    );
+    assert_eq!(
+        captures[4].body["input"]["outcomeId"],
+        outcome_id.to_string()
+    );
+    assert_eq!(
+        captures[4].body["context"]["idempotencyKey"],
+        format!("outcome:{outcome_id}")
     );
 }
 

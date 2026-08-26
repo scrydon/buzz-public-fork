@@ -32,6 +32,29 @@ pub async fn run_migrations(pool: &PgPool) -> Result<()> {
     .await
 }
 
+/// Runs one checked-in additive extension migration under Buzz's schema lock.
+///
+/// The SQL must be static, idempotent, and own only extension-specific objects.
+/// This keeps optional deployment profiles out of Buzz's upstream migration
+/// ledger while preserving serialization with community deletion and core
+/// schema changes.
+pub async fn run_additive_extension_migration(
+    pool: &PgPool,
+    migration_sql: &'static str,
+) -> Result<()> {
+    with_exclusive_schema_destruction_lock(pool, |mut conn| async move {
+        let outcome = async {
+            let mut tx = conn.begin().await?;
+            sqlx::raw_sql(migration_sql).execute(&mut *tx).await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        (conn, outcome)
+    })
+    .await
+}
+
 #[cfg(test)]
 pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result<()> {
     with_exclusive_schema_destruction_lock(pool, |mut conn| async move {

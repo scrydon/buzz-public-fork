@@ -21,6 +21,8 @@ use crate::state::AppState;
 /// outbox table in the same transaction as the Buzz event.
 #[derive(Clone, Debug)]
 pub struct AcceptedEventEvidence {
+    /// Stable idempotency key for the transactional commit outcome.
+    pub outcome_id: uuid::Uuid,
     /// Server-derived tenant, connection, and correlation context.
     pub context: RequestContext,
     /// Verified, tenant-bound principal and current revocation generations.
