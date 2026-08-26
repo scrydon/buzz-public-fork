@@ -1,0 +1,35 @@
+schema_version: 1
+distribution: scrydon-buzz
+upstream:
+  repository: block/buzz
+  branch: main
+  reviewed_baseline: e8172b5baccd0f4a711f5e19a3bc4313708f1c78
+mirror:
+  repository: scrydon/buzz
+  branch: upstream-main
+limits:
+  max_downstream_commits: 80
+  max_downstream_files: 400
+  max_upstream_overlap_files: 80
+patches:
+  - id: SCRYDON-0001
+    title: Fork governance and upstream synchronization
+    category: distribution
+    status: active
+    owner: XavierGeerinck
+    rationale: >-
+      Preserve upstream ancestry, make every downstream delta auditable, and ensure
+      upstream changes arrive through reviewed, evidence-bearing pull requests.
+    upstream_pr: null
+    removal_condition: Retain while Scrydon distributes Buzz from this fork.
+    tests:
+      - scripts/test-scrydon-upstream-foundation.sh
+    touched_paths:
+      - path: .scrydon/patch-ledger.yaml
+      - path: .github/CODEOWNERS
+      - path: .github/workflows/scrydon-fork-foundation.yml
+      - path: .github/workflows/scrydon-upstream-sync.yml
+      - path: SCRYDON.md
+      - path: scripts/scrydon/upstream-report.sh
+      - path: scripts/test-scrydon-upstream-foundation.sh
+    conflict_history: []

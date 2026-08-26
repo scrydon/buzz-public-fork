@@ -1,1 +1,9 @@
 * @block/buzz-oss-team
+
+# Scrydon downstream distribution and upgrade controls.
+/.scrydon/ @XavierGeerinck
+/.github/workflows/scrydon-fork-foundation.yml @XavierGeerinck
+/.github/workflows/scrydon-upstream-sync.yml @XavierGeerinck
+/SCRYDON.md @XavierGeerinck
+/scripts/scrydon/ @XavierGeerinck
+/scripts/test-scrydon-upstream-foundation.sh @XavierGeerinck

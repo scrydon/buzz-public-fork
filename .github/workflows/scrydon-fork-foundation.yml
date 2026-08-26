@@ -1,0 +1,49 @@
+name: Scrydon fork foundation
+
+on:
+  pull_request:
+    paths:
+      - ".scrydon/**"
+      - ".github/CODEOWNERS"
+      - ".github/workflows/scrydon-fork-foundation.yml"
+      - ".github/workflows/scrydon-upstream-sync.yml"
+      - "SCRYDON.md"
+      - "scripts/scrydon/**"
+      - "scripts/test-scrydon-upstream-foundation.sh"
+  push:
+    branches: [main]
+    paths:
+      - ".scrydon/**"
+      - ".github/CODEOWNERS"
+      - ".github/workflows/scrydon-fork-foundation.yml"
+      - ".github/workflows/scrydon-upstream-sync.yml"
+      - "SCRYDON.md"
+      - "scripts/scrydon/**"
+      - "scripts/test-scrydon-upstream-foundation.sh"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: github.repository == 'scrydon/buzz'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch protected upstream mirror
+        run: >-
+          git fetch --no-tags origin
+          refs/heads/upstream-main:refs/remotes/origin/upstream-main
+
+      - name: Verify fork governance contracts
+        run: scripts/test-scrydon-upstream-foundation.sh
+
+      - name: Enforce patch ledger and budget
+        run: >-
+          scripts/scrydon/upstream-report.sh --check
+          HEAD origin/upstream-main .scrydon/patch-ledger.yaml

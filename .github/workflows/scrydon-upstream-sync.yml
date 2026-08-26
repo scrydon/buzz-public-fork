@@ -1,0 +1,145 @@
+name: Scrydon upstream sync
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: scrydon-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  open-sync-pr:
+    if: github.repository == 'scrydon/buzz'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Configure remotes and identity
+        run: |
+          set -euo pipefail
+          git config user.name "scrydon-upstream-sync[bot]"
+          git config user.email "scrydon-upstream-sync[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/block/buzz.git
+          git fetch --no-tags upstream main:refs/remotes/upstream/main
+          git fetch --no-tags origin \
+            main:refs/remotes/origin/main \
+            upstream-main:refs/remotes/origin/upstream-main
+
+      - name: Fast-forward protected upstream mirror
+        run: |
+          set -euo pipefail
+          mirror_sha="$(git rev-parse origin/upstream-main)"
+          upstream_sha="$(git rev-parse upstream/main)"
+          if ! git merge-base --is-ancestor "$mirror_sha" "$upstream_sha"; then
+            echo "::error::block/buzz main is not a fast-forward of protected upstream-main"
+            exit 1
+          fi
+          if [[ "$mirror_sha" != "$upstream_sha" ]]; then
+            git push origin upstream/main:refs/heads/upstream-main
+          fi
+          {
+            echo "### Protected upstream mirror"
+            echo
+            echo "\`upstream-main\` resolves to \`$upstream_sha\`."
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Decide whether a sync is required
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          upstream_sha="$(git rev-parse upstream/main)"
+          short_sha="${upstream_sha:0:12}"
+          branch="sync/upstream-$short_sha"
+          if git merge-base --is-ancestor upstream/main origin/main; then
+            echo "needed=false" >>"$GITHUB_OUTPUT"
+            echo "Downstream main already contains \`$upstream_sha\`." >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          existing_pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open \
+            --head "$branch" --json number --jq '.[0].number')"
+          if [[ -n "$existing_pr" ]]; then
+            echo "needed=false" >>"$GITHUB_OUTPUT"
+            echo "Sync PR #$existing_pr already tracks \`$upstream_sha\`." >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo "needed=true"
+            echo "upstream_sha=$upstream_sha"
+            echo "short_sha=$short_sha"
+            echo "branch=$branch"
+          } >>"$GITHUB_OUTPUT"
+
+      - name: Generate review report
+        if: steps.sync.outputs.needed == 'true'
+        run: >-
+          scripts/scrydon/upstream-report.sh
+          origin/main upstream/main .scrydon/patch-ledger.yaml
+          >"$RUNNER_TEMP/scrydon-upstream-report.md"
+
+      - name: Create signed merge branch
+        if: steps.sync.outputs.needed == 'true'
+        env:
+          SYNC_BRANCH: ${{ steps.sync.outputs.branch }}
+          UPSTREAM_SHA: ${{ steps.sync.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          git switch --create "$SYNC_BRANCH" origin/main
+          if ! git merge --no-ff --signoff \
+            -m "chore(upstream): merge block/buzz main at $UPSTREAM_SHA" \
+            upstream/main; then
+            {
+              echo "### Upstream merge conflict"
+              echo
+              echo "Manual resolution is required for \`$UPSTREAM_SHA\`:"
+              git diff --name-only --diff-filter=U | sed 's/^/- `/' | sed 's/$/`/'
+            } >>"$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          scripts/test-scrydon-upstream-foundation.sh
+          scripts/scrydon/upstream-report.sh --check \
+            HEAD upstream/main .scrydon/patch-ledger.yaml >/dev/null
+          git push origin "HEAD:refs/heads/$SYNC_BRANCH"
+
+      - name: Open review-only sync pull request
+        if: steps.sync.outputs.needed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SYNC_BRANCH: ${{ steps.sync.outputs.branch }}
+          UPSTREAM_SHA: ${{ steps.sync.outputs.upstream_sha }}
+          SHORT_SHA: ${{ steps.sync.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          body="$RUNNER_TEMP/scrydon-upstream-pr.md"
+          {
+            echo "## Review-only upstream merge"
+            echo
+            echo "Merges \`block/buzz:main\` at \`$UPSTREAM_SHA\` into the Scrydon distribution."
+            echo
+            echo "This workflow does **not** merge or deploy the pull request. User approval and every downstream gate remain mandatory."
+            echo
+            cat "$RUNNER_TEMP/scrydon-upstream-report.md"
+          } >"$body"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$SYNC_BRANCH" \
+            --title "chore(upstream): merge block/buzz at $SHORT_SHA" \
+            --body-file "$body"
+
+      - name: Dispatch fork validation on the immutable sync branch
+        if: steps.sync.outputs.needed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SYNC_BRANCH: ${{ steps.sync.outputs.branch }}
+        run: >-
+          gh workflow run scrydon-fork-foundation.yml
+          --repo "$GITHUB_REPOSITORY" --ref "$SYNC_BRANCH"
