@@ -10,7 +10,7 @@ use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMessage, Utf8Bytes as WsUtf8Bytes};
 use dashmap::DashMap;
 use futures_util::future::join_all;
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{mpsc, watch, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -21,6 +21,7 @@ use buzz_core::tenant::TenantContext;
 use buzz_core::CommunityId;
 use buzz_db::Db;
 use buzz_media::MediaStorage;
+use buzz_provider::{ProviderSet, ResolvedPrincipal, RevocationCommand};
 use buzz_pubsub::cache_invalidation::CacheInvalidation;
 use buzz_pubsub::conn_control::ConnControl;
 use buzz_pubsub::rate_limiter::RedisRateLimiter;
@@ -32,9 +33,11 @@ use deadpool_redis;
 use crate::audio::AudioRoomManager;
 use crate::config::Config;
 use crate::connection::{ConnectionSubscriptions, RestartClose};
+use crate::provider_runtime::AcceptedEventCommitter;
 use crate::subscription::SubscriptionRegistry;
 
 pub(crate) type ScopedPubkeyKey = (CommunityId, [u8; 32]);
+pub(crate) type ProviderDeliveryBarrier = Arc<RwLock<bool>>;
 
 /// Why a community-bound socket is being asked to stop.
 ///
@@ -107,7 +110,70 @@ struct ConnEntry {
     backpressure_count: Arc<AtomicU8>,
     subscriptions: ConnectionSubscriptions,
     authenticated_pubkey: Arc<std::sync::RwLock<Option<Vec<u8>>>>,
+    /// Tenant-bound provider principal used at delivery and revocation gates.
+    authenticated_principal: Arc<std::sync::RwLock<Option<ResolvedPrincipal>>>,
+    /// Linearization barrier shared with the socket writer during revocation.
+    provider_delivery_barrier: ProviderDeliveryBarrier,
     grace_limit: u8,
+}
+
+struct ProviderConnectionEntry {
+    community_id: CommunityId,
+    principal: ResolvedPrincipal,
+    cancel: CancellationToken,
+}
+
+/// RAII registration for non-relay sockets that still require live provider revocation.
+pub(crate) struct ProviderConnectionRegistration {
+    manager: Arc<ConnectionManager>,
+    conn_id: Uuid,
+}
+
+impl Drop for ProviderConnectionRegistration {
+    fn drop(&mut self) {
+        self.manager.provider_connections.remove(&self.conn_id);
+    }
+}
+
+fn revocation_selector_matches(
+    command: &RevocationCommand,
+    conn_id: Uuid,
+    principal: &ResolvedPrincipal,
+) -> bool {
+    if command
+        .selector
+        .connection_id
+        .is_some_and(|value| value != conn_id)
+        || command
+            .selector
+            .principal_id
+            .as_ref()
+            .is_some_and(|value| value != &principal.principal_id)
+        || command
+            .selector
+            .session_id
+            .as_ref()
+            .is_some_and(|value| principal.session_id.as_ref() != Some(value))
+        || command
+            .selector
+            .verified_pubkey
+            .is_some_and(|value| value != principal.verified_pubkey)
+    {
+        return false;
+    }
+    let has_generation_floor = command.minimum_session_generation.is_some()
+        || command.minimum_device_generation.is_some()
+        || command.minimum_member_generation.is_some();
+    let stale_generation = command
+        .minimum_session_generation
+        .is_some_and(|minimum| principal.session_generation < minimum)
+        || command
+            .minimum_device_generation
+            .is_some_and(|minimum| principal.device_generation < minimum)
+        || command
+            .minimum_member_generation
+            .is_some_and(|minimum| principal.member_generation < minimum);
+    !has_generation_floor || stale_generation
 }
 
 /// Community-scoped lifecycle registry shared by every long-lived socket type.
@@ -236,6 +302,7 @@ where
 /// Tracks active Nostr WebSocket connections and provides message routing by connection ID.
 pub struct ConnectionManager {
     connections: DashMap<Uuid, ConnEntry>,
+    provider_connections: DashMap<Uuid, ProviderConnectionEntry>,
     /// Sticky drain flag set by [`Self::drain_all`]. Registrations that land
     /// after the drain snapshot self-signal, so no upgrade-vs-shutdown
     /// interleaving can produce a connection that misses the restart close.
@@ -247,6 +314,7 @@ impl ConnectionManager {
     pub fn new() -> Self {
         Self {
             connections: DashMap::new(),
+            provider_connections: DashMap::new(),
             draining: AtomicBool::new(false),
         }
     }
@@ -268,9 +336,10 @@ impl ConnectionManager {
         backpressure_count: Arc<AtomicU8>,
         subscriptions: ConnectionSubscriptions,
         grace_limit: u8,
-    ) {
+    ) -> ProviderDeliveryBarrier {
         let drain_ctrl_tx = ctrl_tx.clone();
         let drain_cancel = cancel.clone();
+        let provider_delivery_barrier = Arc::new(RwLock::new(false));
         self.connections.insert(
             conn_id,
             ConnEntry {
@@ -282,6 +351,8 @@ impl ConnectionManager {
                 backpressure_count,
                 subscriptions,
                 authenticated_pubkey: Arc::new(std::sync::RwLock::new(None)),
+                authenticated_principal: Arc::new(std::sync::RwLock::new(None)),
+                provider_delivery_barrier: Arc::clone(&provider_delivery_barrier),
                 grace_limit,
             },
         );
@@ -297,6 +368,7 @@ impl ConnectionManager {
             let _ = drain_ctrl_tx.try_send(Self::restart_close_frame());
             drain_cancel.cancel();
         }
+        provider_delivery_barrier
     }
 
     /// Removes a connection from the registry.
@@ -304,13 +376,59 @@ impl ConnectionManager {
         self.connections.remove(&conn_id);
     }
 
-    /// Record the authenticated pubkey for a connection after NIP-42 succeeds.
-    pub fn set_authenticated_pubkey(&self, conn_id: Uuid, pubkey_bytes: Vec<u8>) {
+    /// Record the tenant-bound principal after NIP-42 and provider checks succeed.
+    pub fn set_authenticated_principal(&self, conn_id: Uuid, principal: ResolvedPrincipal) {
         if let Some(entry) = self.connections.get(&conn_id) {
-            if let Ok(mut slot) = entry.authenticated_pubkey.write() {
-                *slot = Some(pubkey_bytes);
+            if let Ok(mut principal_slot) = entry.authenticated_principal.write() {
+                *principal_slot = Some(principal.clone());
+            }
+            if let Ok(mut pubkey_slot) = entry.authenticated_pubkey.write() {
+                *pubkey_slot = Some(principal.verified_pubkey.to_vec());
             }
         }
+    }
+
+    /// Record only an authenticated pubkey in unit fixtures predating provider principals.
+    #[cfg(test)]
+    pub fn set_authenticated_pubkey(&self, conn_id: Uuid, pubkey_bytes: Vec<u8>) {
+        let Some(community_id) = self
+            .connections
+            .get(&conn_id)
+            .map(|entry| *entry.community_id.as_uuid())
+        else {
+            return;
+        };
+        let Ok(verified_pubkey) = <[u8; 32]>::try_from(pubkey_bytes.as_slice()) else {
+            return;
+        };
+        let identifier = format!("nostr:{}", hex::encode(verified_pubkey));
+        let Ok(principal_id) = buzz_provider::PrincipalId::new(identifier.clone()) else {
+            return;
+        };
+        let Ok(subject_id) = buzz_provider::SubjectId::new(identifier) else {
+            return;
+        };
+        let Ok(tenant_host) = buzz_provider::TenantHost::new("test.invalid") else {
+            return;
+        };
+        self.set_authenticated_principal(
+            conn_id,
+            ResolvedPrincipal {
+                version: buzz_provider::CONTRACT_VERSION,
+                community_id,
+                tenant_host,
+                principal_id,
+                subject_id,
+                actor_kind: buzz_provider::ActorKind::Unclassified,
+                verified_pubkey,
+                scopes: buzz_provider::BoundedVec::default(),
+                session_id: None,
+                session_generation: 0,
+                device_generation: 0,
+                member_generation: 0,
+                valid_until_unix_ms: None,
+            },
+        );
     }
 
     /// Return live connection IDs authenticated as `pubkey_bytes` in one community.
@@ -348,6 +466,107 @@ impl ConnectionManager {
         self.connections
             .get(&conn_id)
             .and_then(|entry| entry.authenticated_pubkey.read().ok()?.clone())
+    }
+
+    /// Return the tenant-bound provider principal recorded for a connection.
+    pub fn principal_for_conn(&self, conn_id: Uuid) -> Option<ResolvedPrincipal> {
+        self.connections
+            .get(&conn_id)
+            .and_then(|entry| entry.authenticated_principal.read().ok()?.clone())
+    }
+
+    /// Cancel one live connection after a provider revocation decision.
+    pub async fn cancel_connection(&self, conn_id: Uuid) -> bool {
+        let target = self.connections.get(&conn_id).map(|entry| {
+            (
+                Arc::clone(&entry.provider_delivery_barrier),
+                entry.cancel.clone(),
+            )
+        });
+        let Some((barrier, cancel)) = target else {
+            return false;
+        };
+        let mut revoked = barrier.write().await;
+        *revoked = true;
+        cancel.cancel();
+        true
+    }
+
+    /// Registers an authenticated non-relay socket for provider revocation.
+    pub(crate) fn register_provider_connection(
+        self: &Arc<Self>,
+        conn_id: Uuid,
+        community_id: CommunityId,
+        principal: ResolvedPrincipal,
+        cancel: CancellationToken,
+    ) -> ProviderConnectionRegistration {
+        self.provider_connections.insert(
+            conn_id,
+            ProviderConnectionEntry {
+                community_id,
+                principal,
+                cancel,
+            },
+        );
+        ProviderConnectionRegistration {
+            manager: Arc::clone(self),
+            conn_id,
+        }
+    }
+
+    /// Disconnect every local connection selected by a validated revocation command.
+    pub async fn apply_revocation_command(&self, command: &RevocationCommand) -> usize {
+        if command.validate().is_err() {
+            return 0;
+        }
+        let relay_targets = self
+            .connections
+            .iter()
+            .filter_map(|entry| {
+                if *entry.community_id.as_uuid() != command.selector.community_id {
+                    return None;
+                }
+                let Ok(principal_slot) = entry.authenticated_principal.read() else {
+                    return None;
+                };
+                let principal = principal_slot.as_ref()?;
+                if !revocation_selector_matches(command, *entry.key(), principal) {
+                    return None;
+                }
+                Some((
+                    Arc::clone(&entry.provider_delivery_barrier),
+                    entry.cancel.clone(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        let provider_targets = self
+            .provider_connections
+            .iter()
+            .filter_map(|entry| {
+                (entry.community_id == CommunityId::from_uuid(command.selector.community_id)
+                    && revocation_selector_matches(command, *entry.key(), &entry.principal))
+                .then(|| entry.cancel.clone())
+            })
+            .collect::<Vec<_>>();
+
+        let mut disconnected = 0;
+        for (barrier, cancel) in relay_targets {
+            let mut revoked = barrier.write().await;
+            if *revoked {
+                continue;
+            }
+            *revoked = true;
+            cancel.cancel();
+            disconnected += 1;
+        }
+        for cancel in provider_targets {
+            if cancel.is_cancelled() {
+                continue;
+            }
+            cancel.cancel();
+            disconnected += 1;
+        }
+        disconnected
     }
 
     /// Disconnect every live connection authenticated as `pubkey` **in
@@ -640,6 +859,10 @@ pub struct AppState {
     pub pubsub: Arc<PubSubManager>,
     /// Authentication service.
     pub auth: Arc<AuthService>,
+    /// Immutable extension providers selected before the state is shared.
+    pub providers: Arc<ProviderSet>,
+    /// Optional adapter-owned accepted-event outcome writer.
+    pub accepted_event_committer: Option<Arc<dyn AcceptedEventCommitter>>,
     /// Full-text search service.
     pub search: Arc<SearchService>,
     /// Registry of active client subscriptions.
@@ -865,6 +1088,8 @@ impl AppState {
             audit: audit_arc,
             pubsub,
             auth: Arc::new(auth),
+            providers: Arc::new(ProviderSet::default()),
+            accepted_event_committer: None,
             search: search_arc,
             sub_registry: Arc::new(SubscriptionRegistry::new()),
             conn_manager: Arc::new(ConnectionManager::new()),
@@ -953,6 +1178,24 @@ impl AppState {
                 handle: audit_worker_handle,
             },
         )
+    }
+
+    /// Replaces the stock provider set before this state is placed in an [`Arc`].
+    ///
+    /// Production composition calls this exactly once at startup. Existing Buzz
+    /// deployments omit it and retain the default-compatible provider set.
+    pub fn with_providers(mut self, providers: ProviderSet) -> Self {
+        self.providers = Arc::new(providers);
+        self
+    }
+
+    /// Installs adapter-owned accepted-event evidence persistence before sharing state.
+    pub fn with_accepted_event_committer(
+        mut self,
+        committer: Arc<dyn AcceptedEventCommitter>,
+    ) -> Self {
+        self.accepted_event_committer = Some(committer);
+        self
     }
 
     /// Inter-relay mesh handle. `None` ⇒ mesh-off / single-instance: callers
@@ -1506,6 +1749,7 @@ mod tests {
             ),
             remote_addr: "127.0.0.1:1234".parse().unwrap(),
             auth_state: RwLock::new(AuthState::Failed),
+            resolved_principal: RwLock::new(None),
             subscriptions: Arc::new(Mutex::new(HashMap::new())),
             send_tx: tx.clone(),
             ctrl_tx,
@@ -1627,6 +1871,124 @@ mod tests {
         mgr.set_authenticated_pubkey(conn_id, pubkey.clone());
         assert_eq!(mgr.pubkey_for_conn(conn_id), Some(pubkey));
         assert_eq!(mgr.pubkey_for_conn(Uuid::new_v4()), None);
+    }
+
+    #[tokio::test]
+    async fn provider_revocation_cancels_external_socket_only_when_generation_is_stale() {
+        let manager = Arc::new(ConnectionManager::new());
+        let community_id = CommunityId::from_uuid(Uuid::new_v4());
+        let conn_id = Uuid::new_v4();
+        let cancel = CancellationToken::new();
+        let principal_id = buzz_provider::PrincipalId::new("principal:test").expect("principal id");
+        let principal = ResolvedPrincipal {
+            version: buzz_provider::CONTRACT_VERSION,
+            community_id: *community_id.as_uuid(),
+            tenant_host: buzz_provider::TenantHost::new("test.invalid").expect("tenant host"),
+            principal_id: principal_id.clone(),
+            subject_id: buzz_provider::SubjectId::new("subject:test").expect("subject id"),
+            actor_kind: buzz_provider::ActorKind::Human,
+            verified_pubkey: [7u8; 32],
+            scopes: buzz_provider::BoundedVec::default(),
+            session_id: None,
+            session_generation: 4,
+            device_generation: 6,
+            member_generation: 8,
+            valid_until_unix_ms: None,
+        };
+        let _registration =
+            manager.register_provider_connection(conn_id, community_id, principal, cancel.clone());
+        let command = |minimum_session_generation| buzz_provider::RevocationCommand {
+            version: buzz_provider::CONTRACT_VERSION,
+            selector: buzz_provider::RevocationSelector {
+                community_id: *community_id.as_uuid(),
+                connection_id: None,
+                principal_id: Some(principal_id.clone()),
+                session_id: None,
+                verified_pubkey: None,
+            },
+            minimum_session_generation: Some(minimum_session_generation),
+            minimum_device_generation: None,
+            minimum_member_generation: None,
+            decision_id: buzz_provider::DecisionId::new("revocation:test").expect("decision id"),
+            code: buzz_provider::OutcomeCode::new("session_revoked").expect("outcome code"),
+        };
+
+        assert_eq!(manager.apply_revocation_command(&command(4)).await, 0);
+        assert!(!cancel.is_cancelled());
+        assert_eq!(manager.apply_revocation_command(&command(5)).await, 1);
+        assert!(cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn provider_revocation_closes_relay_delivery_barrier_once() {
+        let manager = ConnectionManager::new();
+        let community_id = CommunityId::from_uuid(Uuid::new_v4());
+        let conn_id = Uuid::new_v4();
+        let cancel = CancellationToken::new();
+        let (tx, _rx) = mpsc::channel(1);
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(1);
+        let barrier = manager.register(
+            conn_id,
+            tx,
+            ctrl_tx,
+            None,
+            cancel.clone(),
+            community_id,
+            Arc::new(AtomicU8::new(0)),
+            Arc::new(Mutex::new(HashMap::new())),
+            3,
+        );
+        manager.set_authenticated_principal(
+            conn_id,
+            ResolvedPrincipal {
+                version: buzz_provider::CONTRACT_VERSION,
+                community_id: *community_id.as_uuid(),
+                tenant_host: buzz_provider::TenantHost::new("test.invalid").expect("tenant host"),
+                principal_id: buzz_provider::PrincipalId::new("principal:relay-test")
+                    .expect("principal id"),
+                subject_id: buzz_provider::SubjectId::new("subject:relay-test")
+                    .expect("subject id"),
+                actor_kind: buzz_provider::ActorKind::Human,
+                verified_pubkey: [8u8; 32],
+                scopes: buzz_provider::BoundedVec::default(),
+                session_id: None,
+                session_generation: 1,
+                device_generation: 1,
+                member_generation: 1,
+                valid_until_unix_ms: None,
+            },
+        );
+        let command = buzz_provider::RevocationCommand {
+            version: buzz_provider::CONTRACT_VERSION,
+            selector: buzz_provider::RevocationSelector {
+                community_id: *community_id.as_uuid(),
+                connection_id: Some(conn_id),
+                principal_id: None,
+                session_id: None,
+                verified_pubkey: None,
+            },
+            minimum_session_generation: None,
+            minimum_device_generation: None,
+            minimum_member_generation: None,
+            decision_id: buzz_provider::DecisionId::new("revocation:relay-test")
+                .expect("decision id"),
+            code: buzz_provider::OutcomeCode::new("session_revoked").expect("outcome code"),
+        };
+
+        let mut mismatched_conjunction = command.clone();
+        mismatched_conjunction.selector.principal_id =
+            Some(buzz_provider::PrincipalId::new("principal:someone-else").expect("principal id"));
+        assert_eq!(
+            manager
+                .apply_revocation_command(&mismatched_conjunction)
+                .await,
+            0
+        );
+        assert!(!*barrier.read().await);
+        assert_eq!(manager.apply_revocation_command(&command).await, 1);
+        assert!(*barrier.read().await);
+        assert!(cancel.is_cancelled());
+        assert_eq!(manager.apply_revocation_command(&command).await, 0);
     }
 
     #[tokio::test]

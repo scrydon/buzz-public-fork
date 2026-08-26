@@ -399,6 +399,32 @@ impl Db {
         d_tag: &str,
         channel_id: Option<Uuid>,
     ) -> Result<(StoredEvent, bool)> {
+        self.replace_parameterized_event_with_commit_hook(
+            community_id,
+            event,
+            d_tag,
+            channel_id,
+            None,
+        )
+        .await
+    }
+
+    /// Atomically replace a parameterized event and run optional work before commit.
+    ///
+    /// The hook runs only when the incoming event becomes the live coordinate
+    /// head. Its failure rolls back the replacement and mention indexing.
+    #[datastore_span(
+        name = "replace_parameterized_event_with_commit_hook",
+        system = "postgresql"
+    )]
+    pub async fn replace_parameterized_event_with_commit_hook(
+        &self,
+        community_id: CommunityId,
+        event: &nostr::Event,
+        d_tag: &str,
+        channel_id: Option<Uuid>,
+        commit_hook: Option<&dyn crate::event_commit::EventCommitHook>,
+    ) -> Result<(StoredEvent, bool)> {
         let (mut tx, transaction_timer) = observability::begin_transaction(
             &self.pool,
             TransactionOperation::ReplaceParameterizedEvent,
@@ -418,6 +444,13 @@ impl Db {
                     .await?;
                 let was_inserted = result.status == ParameterizedReplaceStatus::Inserted;
                 if was_inserted {
+                    crate::event_commit::run_event_commit_hook(
+                        commit_hook,
+                        &mut tx,
+                        &result.event,
+                        true,
+                    )
+                    .await?;
                     tx.commit().await?;
                 } else {
                     tx.rollback().await?;

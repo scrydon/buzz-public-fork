@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use buzz_provider::Operation;
 use nostr::Filter;
 use tracing::warn;
 
@@ -11,6 +12,7 @@ use crate::handlers::req::{
     filter_can_match_shared_gated_kinds, result_gated_count_safe_for_pushdown,
 };
 use crate::protocol::RelayMessage;
+use crate::provider_gate::{gate_subscription_scope, principal_context, GateError};
 use crate::state::AppState;
 
 /// Handle a COUNT message: require auth, enforce channel access, execute filters,
@@ -37,6 +39,47 @@ pub async fn handle_count(
             }
         }
     };
+    let requested_channel_ids = match super::req::extract_channel_ids_from_filters_limited(&filters)
+    {
+        Ok(channel_ids) => channel_ids,
+        Err(()) => {
+            conn.send(RelayMessage::closed(
+                &sub_id,
+                "restricted: too many explicit channels",
+            ));
+            return;
+        }
+    };
+    let principal = match conn.resolved_principal.read().await.clone() {
+        Some(principal) => principal,
+        None => {
+            conn.send(RelayMessage::closed(
+                &sub_id,
+                "auth-required: identity context unavailable",
+            ));
+            conn.cancel.cancel();
+            return;
+        }
+    };
+    let provider_context = principal_context(&principal, uuid::Uuid::new_v4(), Some(conn.conn_id));
+    if let Err(error) = gate_subscription_scope(
+        &state,
+        provider_context,
+        principal,
+        Operation::HistoryCount,
+        &sub_id,
+        requested_channel_ids.as_deref(),
+        None,
+        "history_count_allowed",
+    )
+    .await
+    {
+        conn.send(RelayMessage::closed(&sub_id, &error.client_message()));
+        if matches!(error, GateError::Revoked { .. }) {
+            conn.cancel.cancel();
+        }
+        return;
+    }
 
     // P-gated kinds (gift wraps, member notifications, observer frames) require
     // the caller's own pubkey in the #p tag — same enforcement as WS REQ handler.
@@ -63,22 +106,10 @@ pub async fn handle_count(
         return;
     }
 
-    let requested_channel_sets =
-        match super::req::extract_channel_ids_from_filters_limited(&filters) {
-            Ok(_) => filters
-                .iter()
-                .map(|filter| {
-                    super::req::extract_channel_ids_from_filters(std::slice::from_ref(filter))
-                })
-                .collect::<Vec<_>>(),
-            Err(()) => {
-                conn.send(RelayMessage::closed(
-                    &sub_id,
-                    "restricted: too many explicit channels",
-                ));
-                return;
-            }
-        };
+    let requested_channel_sets = filters
+        .iter()
+        .map(|filter| super::req::extract_channel_ids_from_filters(std::slice::from_ref(filter)))
+        .collect::<Vec<_>>();
 
     // Get channels this user can access — same enforcement as WS REQ handler.
     let mut accessible_channels = match state

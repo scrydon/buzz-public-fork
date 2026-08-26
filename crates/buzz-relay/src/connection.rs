@@ -16,13 +16,14 @@ use uuid::Uuid;
 
 use buzz_auth::{generate_challenge, AuthContext, LimitType};
 use buzz_core::tenant::TenantContext;
+use buzz_provider::ResolvedPrincipal;
 use nostr::Filter;
 
 use crate::handlers;
 use crate::protocol::{ClientMessage, RelayMessage};
 use crate::state::{
     run_registered_community_connection, AppState, CommunityConnectionControl,
-    CommunityDisconnectReason,
+    CommunityDisconnectReason, ProviderDeliveryBarrier,
 };
 
 /// Maximum time a new socket may hold a connection slot without completing NIP-42 auth.
@@ -68,6 +69,12 @@ pub struct ConnectionState {
     pub remote_addr: SocketAddr,
     /// Current NIP-42 authentication state.
     pub auth_state: RwLock<AuthState>,
+    /// Tenant-bound provider principal resolved before authentication commits.
+    ///
+    /// This remains separate from Buzz's cryptographic [`AuthContext`] so the
+    /// upstream auth model stays intact while enterprise policy can carry
+    /// centrally managed subject, session, device, and membership generations.
+    pub resolved_principal: RwLock<Option<ResolvedPrincipal>>,
     /// Active subscriptions keyed by subscription ID.
     pub subscriptions: ConnectionSubscriptions,
     /// Sender for outbound data messages (EVENT, NOTICE, OK, etc.).
@@ -186,6 +193,7 @@ async fn handle_active_connection(
         auth_state: RwLock::new(AuthState::Pending {
             challenge: challenge.clone(),
         }),
+        resolved_principal: RwLock::new(None),
         subscriptions: Arc::clone(&subscriptions),
         send_tx: tx.clone(),
         ctrl_tx: ctrl_tx.clone(),
@@ -216,7 +224,7 @@ async fn handle_active_connection(
     metrics::gauge!("buzz_ws_connections_active").increment(1.0);
 
     // Register after challenge succeeds — avoids leaked entries on early disconnect.
-    state.conn_manager.register(
+    let provider_delivery_barrier = state.conn_manager.register(
         conn_id,
         tx.clone(),
         ctrl_tx.clone(),
@@ -238,6 +246,7 @@ async fn handle_active_connection(
         restart_rx,
         send_cancel,
         disconnect_reason,
+        provider_delivery_barrier,
     ));
 
     let missed_pongs = Arc::new(AtomicU8::new(0));
@@ -331,25 +340,28 @@ async fn send_loop(
     restart_rx: mpsc::Receiver<RestartClose>,
     cancel: CancellationToken,
     disconnect_reason: watch::Receiver<Option<CommunityDisconnectReason>>,
+    provider_delivery_barrier: ProviderDeliveryBarrier,
 ) {
-    send_loop_inner(
+    send_loop_inner_with_provider_barrier(
         ws_send,
         data_rx,
         ctrl_rx,
         restart_rx,
         cancel,
         disconnect_reason,
+        provider_delivery_barrier,
     )
     .await;
 }
 
-async fn send_loop_inner<S>(
+async fn send_loop_inner_with_provider_barrier<S>(
     mut ws_send: S,
     mut data_rx: mpsc::Receiver<WsMessage>,
     mut ctrl_rx: mpsc::Receiver<WsMessage>,
     mut restart_rx: mpsc::Receiver<RestartClose>,
     cancel: CancellationToken,
     disconnect_reason: watch::Receiver<Option<CommunityDisconnectReason>>,
+    provider_delivery_barrier: ProviderDeliveryBarrier,
 ) where
     S: Sink<WsMessage> + Unpin,
 {
@@ -401,6 +413,10 @@ async fn send_loop_inner<S>(
                 }
             }
             Some(msg) = data_rx.recv() => {
+                let delivery_guard = provider_delivery_barrier.read().await;
+                if *delivery_guard {
+                    break;
+                }
                 let mut batched = 1usize;
                 if ws_send.feed(msg).await.is_err() {
                     break;
@@ -426,6 +442,29 @@ async fn send_loop_inner<S>(
             }
         }
     }
+}
+
+#[cfg(test)]
+async fn send_loop_inner<S>(
+    ws_send: S,
+    data_rx: mpsc::Receiver<WsMessage>,
+    ctrl_rx: mpsc::Receiver<WsMessage>,
+    restart_rx: mpsc::Receiver<RestartClose>,
+    cancel: CancellationToken,
+    disconnect_reason: watch::Receiver<Option<CommunityDisconnectReason>>,
+) where
+    S: Sink<WsMessage> + Unpin,
+{
+    send_loop_inner_with_provider_barrier(
+        ws_send,
+        data_rx,
+        ctrl_rx,
+        restart_rx,
+        cancel,
+        disconnect_reason,
+        Arc::new(RwLock::new(false)),
+    )
+    .await;
 }
 
 /// 3 missed pongs → disconnect.
@@ -876,6 +915,34 @@ mod tests {
             text_payloads(&state.messages),
             vec!["data-0", "data-1", "data-2", "data-3", "data-4"]
         );
+    }
+
+    #[tokio::test]
+    async fn provider_revocation_barrier_drops_queued_data_before_socket_write() {
+        let (data_tx, data_rx) = mpsc::channel(1);
+        let (_ctrl_tx, ctrl_rx) = mpsc::channel(1);
+        data_tx
+            .send(WsMessage::Text("must-not-deliver".into()))
+            .await
+            .expect("queue data frame");
+        let barrier = Arc::new(RwLock::new(true));
+        let (sink, state) = MockSink::new(None);
+        let (_restart_tx, restart_rx) = mpsc::channel(1);
+
+        send_loop_inner_with_provider_barrier(
+            sink,
+            data_rx,
+            ctrl_rx,
+            restart_rx,
+            CancellationToken::new(),
+            ordinary_disconnect_reason(),
+            barrier,
+        )
+        .await;
+
+        let state = state.lock().expect("mock sink poisoned");
+        assert!(state.messages.is_empty());
+        assert_eq!(state.flush_count, 0);
     }
 
     #[tokio::test]

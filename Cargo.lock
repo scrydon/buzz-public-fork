@@ -1284,6 +1284,7 @@ dependencies = [
  "buzz-db",
  "buzz-deletion",
  "buzz-media",
+ "buzz-provider",
  "buzz-pubsub",
  "buzz-relay-mesh",
  "buzz-sdk",

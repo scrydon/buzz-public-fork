@@ -454,6 +454,9 @@ async fn main() -> anyhow::Result<()> {
         media_storage,
     );
     let state = Arc::new(app_state);
+    tokio::spawn(buzz_relay::provider_runtime::run_revocation_worker(
+        Arc::clone(&state),
+    ));
 
     // Inter-relay mesh (BUZZ_MESH seam). `boot_mesh` returns None when the
     // kill switch is off — nothing is bound, published, or spawned, so the

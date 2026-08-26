@@ -39,11 +39,16 @@ use buzz_core::kind::{
 use buzz_core::tenant::TenantContext;
 use buzz_core::verification::verify_event;
 use buzz_core::CommunityId;
+use buzz_provider::{DecisionId, OutcomeCode, PublicMessage, ResolvedPrincipal};
 use nostr::Event;
 
+use crate::provider_gate::{
+    correlation_from_event, event_resource, gate_event_write, principal_context,
+    provider_event_commit_hook, GateError, ProviderEventCommitHook,
+};
 use crate::state::AppState;
 
-use super::event::dispatch_persistent_event;
+use super::event::dispatch_persistent_event_as_principal;
 
 use crate::conformance::{
     self as conf, channel_label, claimed_community_from_event, emit, msg_id_label,
@@ -213,6 +218,8 @@ pub enum IngestAuth {
         channel_ids: Option<Vec<Uuid>>,
         /// WebSocket connection identifier.
         conn_id: Uuid,
+        /// Tenant-bound identity resolved after NIP-42 verification.
+        principal: ResolvedPrincipal,
     },
     /// HTTP bridge authenticated request (NIP-98 or dev X-Pubkey).
     Http {
@@ -222,7 +229,28 @@ pub enum IngestAuth {
         scopes: Vec<Scope>,
         /// How the HTTP request was authenticated.
         auth_method: HttpAuthMethod,
+        /// Tenant-bound identity resolved after NIP-98 or dev verification.
+        principal: ResolvedPrincipal,
     },
+}
+
+fn map_provider_gate_error(error: GateError) -> IngestError {
+    match error {
+        GateError::RemediationRequired {
+            decision_id,
+            code,
+            public_message,
+        } => IngestError::RemediationRequired {
+            decision_id,
+            code,
+            public_message,
+        },
+        GateError::Denied { .. }
+        | GateError::Revoked { .. }
+        | GateError::InvalidAssertion
+        | GateError::InvalidContext => IngestError::AuthFailed(error.client_message()),
+        GateError::Provider(_) => IngestError::Internal(error.client_message()),
+    }
 }
 
 impl IngestAuth {
@@ -242,6 +270,13 @@ impl IngestAuth {
     pub fn scopes(&self) -> &[Scope] {
         match self {
             Self::Nip42 { scopes, .. } | Self::Http { scopes, .. } => scopes,
+        }
+    }
+
+    /// Centrally resolved, tenant-bound principal for policy and audit gates.
+    pub fn principal(&self) -> &ResolvedPrincipal {
+        match self {
+            Self::Nip42 { principal, .. } | Self::Http { principal, .. } => principal,
         }
     }
 
@@ -270,6 +305,70 @@ impl IngestAuth {
     pub fn is_http(&self) -> bool {
         matches!(self, Self::Http { .. })
     }
+}
+
+struct ProviderWriteGate {
+    commit_hook: Option<ProviderEventCommitHook>,
+}
+
+async fn gate_provider_ingest_event(
+    state: &AppState,
+    auth: &IngestAuth,
+    event: &Arc<Event>,
+    channel_id: Option<Uuid>,
+) -> Result<ProviderWriteGate, IngestError> {
+    let context = principal_context(
+        auth.principal(),
+        correlation_from_event(event),
+        auth.conn_id(),
+    );
+    let resource = event_resource(&context, event, channel_id).map_err(map_provider_gate_error)?;
+    let (allowed, admitted) = gate_event_write(
+        state,
+        context.clone(),
+        auth.principal().clone(),
+        resource.clone(),
+        Arc::clone(event),
+    )
+    .await
+    .map_err(map_provider_gate_error)?;
+    debug!(
+        authorization_valid_until_unix_ms = ?allowed.valid_until_unix_ms,
+        classifications = admitted.classifications.len(),
+        "event admitted by provider gates"
+    );
+    Ok(ProviderWriteGate {
+        commit_hook: provider_event_commit_hook(
+            state,
+            &context,
+            auth.principal(),
+            &resource,
+            event,
+            &allowed,
+            &admitted,
+        ),
+    })
+}
+
+async fn ensure_provider_ingest_gate(
+    gate: &mut Option<ProviderWriteGate>,
+    state: &AppState,
+    auth: &IngestAuth,
+    event: &Arc<Event>,
+    channel_id: Option<Uuid>,
+) -> Result<(), IngestError> {
+    if gate.is_none() {
+        *gate = Some(gate_provider_ingest_event(state, auth, event, channel_id).await?);
+    }
+    Ok(())
+}
+
+fn provider_commit_hook_ref(
+    gate: &Option<ProviderWriteGate>,
+) -> Option<&dyn buzz_db::event_commit::EventCommitHook> {
+    gate.as_ref()
+        .and_then(|gate| gate.commit_hook.as_ref())
+        .map(|hook| hook as &dyn buzz_db::event_commit::EventCommitHook)
 }
 
 fn emit_product_feedback_success(
@@ -385,6 +484,15 @@ pub struct IngestResult {
 pub enum IngestError {
     /// Client error (bad event) — WS: OK false, HTTP: 400.
     Rejected(String),
+    /// Content-policy correction required — WS: OK false, HTTP: 422.
+    RemediationRequired {
+        /// Evidence identifier returned by the provider.
+        decision_id: DecisionId,
+        /// Stable machine-readable remediation code.
+        code: OutcomeCode,
+        /// Bounded client-safe guidance.
+        public_message: PublicMessage,
+    },
     /// Auth/scope error — WS: OK false, HTTP: 401/403.
     AuthFailed(String),
     /// Server error — WS: OK false, HTTP: 500.
@@ -605,6 +713,73 @@ pub(crate) async fn derive_reaction_channel(
         Ok(None) => ReactionChannelResult::NotFound,
         Err(e) => ReactionChannelResult::DbError(e.to_string()),
     }
+}
+
+async fn derive_ingest_channel(
+    state: &AppState,
+    tenant: &TenantContext,
+    event: &Event,
+    kind_u32: u32,
+    is_gift_wrap: bool,
+) -> Result<Option<Uuid>, IngestError> {
+    let mut channel_id = if kind_u32 == KIND_REACTION {
+        match derive_reaction_channel(tenant.community(), &state.db, event).await {
+            ReactionChannelResult::Channel(channel_id) => Some(channel_id),
+            ReactionChannelResult::NoChannel => None,
+            ReactionChannelResult::NotFound => {
+                return Err(IngestError::Rejected(
+                    "invalid: reaction target event not found".into(),
+                ));
+            }
+            ReactionChannelResult::NoTarget => {
+                return Err(IngestError::Rejected(
+                    "invalid: reaction must reference a target event via e tag".into(),
+                ));
+            }
+            ReactionChannelResult::DbError(error) => {
+                return Err(IngestError::Internal(format!(
+                    "error: internal error looking up reaction target: {error}"
+                )));
+            }
+        }
+    } else if is_gift_wrap {
+        None
+    } else if kind_u32 == KIND_DELETION {
+        let target_hex = event.tags.iter().find_map(|tag| {
+            if tag.kind().to_string() == "e" {
+                tag.content().and_then(|value| {
+                    (value.len() == 64
+                        && value.chars().all(|character| character.is_ascii_hexdigit()))
+                    .then(|| value.to_string())
+                })
+            } else {
+                None
+            }
+        });
+        match target_hex {
+            Some(hex) => {
+                let target_bytes = hex::decode(&hex).map_err(|_| {
+                    IngestError::Rejected("invalid: malformed deletion target id".into())
+                })?;
+                state
+                    .db
+                    .get_event_by_id(tenant.community(), &target_bytes)
+                    .await
+                    .map_err(|error| {
+                        IngestError::Internal(format!("error: looking up deletion target: {error}"))
+                    })?
+                    .and_then(|target| target.channel_id)
+            }
+            None => None,
+        }
+    } else {
+        extract_channel_id(event)
+    };
+
+    if is_global_only_kind(kind_u32) {
+        channel_id = None;
+    }
+    Ok(channel_id)
 }
 
 /// Kinds that are always global (`channel_id = NULL`).
@@ -2219,8 +2394,6 @@ async fn ingest_event_inner(
             ));
         }
     }
-    let event = std::sync::Arc::try_unwrap(event).unwrap_or_else(|arc| (*arc).clone());
-
     const MAX_TIMESTAMP_DRIFT_SECS: i64 = 900; // ±15 minutes
     let now = chrono::Utc::now().timestamp();
     let event_ts = event.created_at.as_secs() as i64;
@@ -2273,15 +2446,45 @@ async fn ingest_event_inner(
         )));
     }
 
+    // Derive the effective channel before any direct command or sidecar
+    // mutation so central policy sees the same server-owned scope as storage.
+    let channel_id = derive_ingest_channel(state, tenant, &event, kind_u32, is_gift_wrap).await?;
+    if requires_h_channel_scope(kind_u32) && channel_id.is_none() {
+        return Err(IngestError::Rejected(
+            "invalid: channel-scoped events must include an h tag".into(),
+        ));
+    }
+    if let Some(channel_id) = channel_id {
+        check_token_channel_access(&auth, channel_id).map_err(IngestError::AuthFailed)?;
+    } else if auth.channel_ids().is_some() {
+        return Err(IngestError::AuthFailed(
+            "restricted: channel-scoped tokens cannot publish global events".into(),
+        ));
+    }
+
     // Command kinds are routed AFTER signature verification, timestamp check,
     // pubkey/auth match, and scope validation — never before.
     if buzz_core::kind::is_command_kind(kind_u32) {
-        return super::command_executor::handle_command(tenant, state, event, auth).await;
+        let provider_gate =
+            Some(gate_provider_ingest_event(state, &auth, &event, channel_id).await?);
+        let event = match Arc::try_unwrap(event) {
+            Ok(event) => event,
+            Err(shared) => (*shared).clone(),
+        };
+        return super::command_executor::handle_command(
+            tenant,
+            state,
+            event,
+            auth,
+            provider_commit_hook_ref(&provider_gate),
+        )
+        .await;
     }
 
     // Product feedback is sidecarred directly into its private deployment table.
     // It never enters ordinary event storage or subscription fan-out.
     if kind_u32 == KIND_PRODUCT_FEEDBACK {
+        let _gate = gate_provider_ingest_event(state, &auth, &event, channel_id).await?;
         super::product_feedback::handle(tenant, &event, state)
             .await
             .map_err(IngestError::Rejected)?;
@@ -2303,6 +2506,7 @@ async fn ingest_event_inner(
     // report; that is tolerated because reports are non-actioning signals and
     // remain visible only to moderators.
     if kind_u32 == KIND_REPORT {
+        let _gate = gate_provider_ingest_event(state, &auth, &event, channel_id).await?;
         super::report::handle_report_event(tenant, &event, state)
             .await
             .map_err(IngestError::Rejected)?;
@@ -2321,6 +2525,7 @@ async fn ingest_event_inner(
     // The handler independently checks the durable ban state before executing
     // any command, which also covers NIP-98 and missed live disconnects.
     if buzz_core::kind::is_moderation_command_kind(kind_u32) {
+        let _gate = gate_provider_ingest_event(state, &auth, &event, channel_id).await?;
         super::moderation_commands::handle_moderation_command(tenant, state, &event)
             .await
             .map_err(IngestError::Rejected)?;
@@ -2330,6 +2535,8 @@ async fn ingest_event_inner(
             message: String::new(),
         });
     }
+
+    let mut provider_gate = None;
 
     // Community ban / timeout write-block (COMMUNITY_MODERATION_PLAN.md §0
     // decision 4). A timeout is a write-block only — the connection stays open,
@@ -2386,93 +2593,6 @@ async fn ingest_event_inner(
                 )));
             }
         }
-    }
-
-    let mut channel_id = if kind_u32 == KIND_REACTION {
-        match derive_reaction_channel(tenant.community(), &state.db, &event).await {
-            ReactionChannelResult::Channel(ch_id) => Some(ch_id),
-            ReactionChannelResult::NoChannel => None,
-            ReactionChannelResult::NotFound => {
-                return Err(IngestError::Rejected(
-                    "invalid: reaction target event not found".into(),
-                ));
-            }
-            ReactionChannelResult::NoTarget => {
-                return Err(IngestError::Rejected(
-                    "invalid: reaction must reference a target event via e tag".into(),
-                ));
-            }
-            ReactionChannelResult::DbError(e) => {
-                return Err(IngestError::Internal(format!(
-                    "error: internal error looking up reaction target: {e}"
-                )));
-            }
-        }
-    } else if is_gift_wrap {
-        None
-    } else if kind_u32 == KIND_DELETION {
-        // Standard deletion (kind:5): derive channel from the target event.
-        // kind:5 events don't carry an h-tag, so we look up the target event
-        // and use its channel_id. This ensures token-channel, membership, and
-        // archived checks run against the correct channel.
-        let target_hex = event.tags.iter().find_map(|t| {
-            if t.kind().to_string() == "e" {
-                t.content().and_then(|v| {
-                    if v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit()) {
-                        Some(v.to_string())
-                    } else {
-                        None
-                    }
-                })
-            } else {
-                None
-            }
-        });
-        match target_hex {
-            Some(hex) => {
-                let target_bytes = hex::decode(&hex).map_err(|_| {
-                    IngestError::Rejected("invalid: malformed deletion target id".into())
-                })?;
-                match state
-                    .db
-                    .get_event_by_id(tenant.community(), &target_bytes)
-                    .await
-                {
-                    Ok(Some(target)) => target.channel_id,
-                    Ok(None) => None, // target not found — validate_standard_deletion will catch this
-                    Err(e) => {
-                        return Err(IngestError::Internal(format!(
-                            "error: looking up deletion target: {e}"
-                        )));
-                    }
-                }
-            }
-            None => None, // no e-tag — will be caught by single-target enforcement (step 12)
-        }
-    } else {
-        extract_channel_id(&event)
-    };
-
-    if is_global_only_kind(kind_u32) {
-        channel_id = None;
-    }
-
-    if requires_h_channel_scope(kind_u32) && channel_id.is_none() {
-        return Err(IngestError::Rejected(
-            "invalid: channel-scoped events must include an h tag".into(),
-        ));
-    }
-
-    if let Some(ch_id) = channel_id {
-        check_token_channel_access(&auth, ch_id).map_err(IngestError::AuthFailed)?;
-    } else if auth.channel_ids().is_some() {
-        // Channel-scoped tokens cannot publish global events — that would bypass
-        // the token's channel restriction. This covers kind:1 (global text notes),
-        // kind:3 (contact lists), kind:0 (profiles), and kind:9007 (create-group
-        // without an h-tag, which would auto-assign a server UUID).
-        return Err(IngestError::AuthFailed(
-            "restricted: channel-scoped tokens cannot publish global events".into(),
-        ));
     }
 
     let pubkey_bytes = auth.pubkey().to_bytes().to_vec();
@@ -2556,6 +2676,7 @@ async fn ingest_event_inner(
     // gate above exempts relay-admin kinds so timed-out admins keep their
     // administrative capability, which leaves bans to the handler.
     if is_relay_admin_kind(event.kind.as_u16() as u32) {
+        ensure_provider_ingest_gate(&mut provider_gate, state, &auth, &event, channel_id).await?;
         crate::handlers::relay_admin::handle_relay_admin_event(tenant, state, &event)
             .await
             .map_err(map_relay_admin_error)?;
@@ -2599,6 +2720,8 @@ async fn ingest_event_inner(
                 "invalid: leave request must include NIP-70 protected event tag [\"-\"]".into(),
             ));
         }
+
+        ensure_provider_ingest_gate(&mut provider_gate, state, &auth, &event, channel_id).await?;
 
         let sender_hex = event.pubkey.to_hex();
 
@@ -2665,6 +2788,7 @@ async fn ingest_event_inner(
     // NIP-43 admin commands above — the request itself falls through to normal
     // storage so the delta's `["e", request_id]` audit reference resolves.
     if is_identity_archive_request_kind(kind_u32) {
+        ensure_provider_ingest_gate(&mut provider_gate, state, &auth, &event, channel_id).await?;
         crate::handlers::identity_archive::handle_identity_archive_event(tenant, state, &event)
             .await
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
@@ -2847,6 +2971,8 @@ async fn ingest_event_inner(
             })?;
 
         if let Some(client_uuid) = channel_id {
+            ensure_provider_ingest_gate(&mut provider_gate, state, &auth, &event, channel_id)
+                .await?;
             let name = create_name.unwrap_or_default();
             let name = buzz_core::channel::canonical_channel_name(&name);
 
@@ -2916,6 +3042,7 @@ async fn ingest_event_inner(
     }
 
     if kind_u32 == super::push_lease::KIND_PUSH_LEASE {
+        ensure_provider_ingest_gate(&mut provider_gate, state, &auth, &event, channel_id).await?;
         let outcome = super::push_lease::accept(tenant, state, &event, now)
             .await
             .map_err(map_push_accept_error)?;
@@ -3049,6 +3176,7 @@ async fn ingest_event_inner(
         };
 
         validate_reaction_emoji(&event, emoji)?;
+        ensure_provider_ingest_gate(&mut provider_gate, state, &auth, &event, channel_id).await?;
 
         // Atomically upsert the reaction row with this kind:7 event id, then store
         // the event in the same transaction. Ordering is load-bearing: active
@@ -3056,7 +3184,7 @@ async fn ingest_event_inner(
         let thread_params = thread_meta.as_ref().map(|m| m.as_params());
         let (stored_event, was_inserted) = match state
             .db
-            .insert_reaction_event_with_thread_metadata(
+            .insert_reaction_event_with_thread_metadata_and_hook(
                 tenant.community(),
                 &event,
                 channel_id,
@@ -3064,6 +3192,7 @@ async fn ingest_event_inner(
                 &target_id,
                 &actor_bytes,
                 emoji,
+                provider_commit_hook_ref(&provider_gate),
             )
             .await
             .map_err(|e| IngestError::Internal(format!("error: {e}")))?
@@ -3112,12 +3241,13 @@ async fn ingest_event_inner(
             },
         };
         emit(tracer, action, state_for_request(tenant, auth.pubkey()));
-        dispatch_persistent_event(
+        dispatch_persistent_event_as_principal(
             tenant,
             state,
             &stored_event,
             kind_u32,
             &pubkey_hex,
+            auth.principal().clone(),
             threaded_visibility.clone(),
         )
         .await;
@@ -3133,9 +3263,15 @@ async fn ingest_event_inner(
     let (stored_event, was_inserted) = if buzz_core::kind::is_replaceable(kind_u32) {
         // NIP-16 replaceable event — atomic replace with stale-write protection.
         // channel_id is None for global kinds (0, 1, 3) due to step 5b above.
+        ensure_provider_ingest_gate(&mut provider_gate, state, &auth, &event, channel_id).await?;
         state
             .db
-            .replace_addressable_event(tenant.community(), &event, channel_id)
+            .replace_addressable_event_with_commit_hook(
+                tenant.community(),
+                &event,
+                channel_id,
+                provider_commit_hook_ref(&provider_gate),
+            )
             .await
             .map_err(|e| IngestError::Internal(format!("error: {e}")))?
     } else if is_parameterized_replaceable(kind_u32) {
@@ -3148,20 +3284,29 @@ async fn ingest_event_inner(
                 buzz_db::event::D_TAG_MAX_LEN,
             )));
         }
+        ensure_provider_ingest_gate(&mut provider_gate, state, &auth, &event, channel_id).await?;
         state
             .db
-            .replace_parameterized_event(tenant.community(), &event, &d_tag, channel_id)
+            .replace_parameterized_event_with_commit_hook(
+                tenant.community(),
+                &event,
+                &d_tag,
+                channel_id,
+                provider_commit_hook_ref(&provider_gate),
+            )
             .await
             .map_err(|e| IngestError::Internal(format!("error: {e}")))?
     } else {
+        ensure_provider_ingest_gate(&mut provider_gate, state, &auth, &event, channel_id).await?;
         let thread_params = thread_meta.as_ref().map(|m| m.as_params());
         match state
             .db
-            .insert_event_with_thread_metadata(
+            .insert_event_with_thread_metadata_and_hook(
                 tenant.community(),
                 &event,
                 channel_id,
                 thread_params,
+                provider_commit_hook_ref(&provider_gate),
             )
             .await
         {
@@ -3255,12 +3400,13 @@ async fn ingest_event_inner(
         };
         emit(tracer, action, state_for_request(tenant, auth.pubkey()));
     }
-    dispatch_persistent_event(
+    dispatch_persistent_event_as_principal(
         tenant,
         state,
         &stored_event,
         kind_u32,
         &pubkey_hex,
+        auth.principal().clone(),
         threaded_visibility.clone(),
     )
     .await;
@@ -3286,6 +3432,26 @@ mod tests {
         KIND_STREAM_MESSAGE_DIFF, KIND_TEAM, KIND_USER_STATUS,
     };
     use nostr::{EventBuilder, Kind};
+
+    fn test_principal(tenant: &TenantContext, pubkey: nostr::PublicKey) -> ResolvedPrincipal {
+        let identifier = format!("nostr:{}", pubkey.to_hex());
+        ResolvedPrincipal {
+            version: buzz_provider::CONTRACT_VERSION,
+            community_id: *tenant.community().as_uuid(),
+            tenant_host: buzz_provider::TenantHost::new(tenant.host()).expect("tenant host"),
+            principal_id: buzz_provider::PrincipalId::new(identifier.clone())
+                .expect("principal id"),
+            subject_id: buzz_provider::SubjectId::new(identifier).expect("subject id"),
+            actor_kind: buzz_provider::ActorKind::Unclassified,
+            verified_pubkey: pubkey.to_bytes(),
+            scopes: buzz_provider::BoundedVec::default(),
+            session_id: None,
+            session_generation: 0,
+            device_generation: 0,
+            member_generation: 0,
+            valid_until_unix_ms: None,
+        }
+    }
 
     #[test]
     fn missing_huddle_backing_channel_is_a_client_rejection() {
@@ -3619,6 +3785,7 @@ mod tests {
             pubkey: keys.public_key(),
             scopes: vec![Scope::MessagesWrite],
             auth_method: HttpAuthMethod::Nip98,
+            principal: test_principal(&tenant, keys.public_key()),
         };
         let tracer = Arc::new(VecTracer::default());
         let abstract_state = state_for_request(&tenant, auth.pubkey());
@@ -4028,11 +4195,16 @@ mod tests {
     fn accounting_uses_authenticated_principal_pubkey() {
         let principal = nostr::Keys::generate();
         let envelope_signer = nostr::Keys::generate();
+        let tenant = TenantContext::resolved(
+            buzz_core::CommunityId::from_uuid(Uuid::new_v4()),
+            "accounting.test",
+        );
         let auth = IngestAuth::Nip42 {
             pubkey: principal.public_key(),
             scopes: vec![],
             channel_ids: None,
             conn_id: Uuid::new_v4(),
+            principal: test_principal(&tenant, principal.public_key()),
         };
 
         assert_ne!(principal.public_key(), envelope_signer.public_key());
@@ -4046,10 +4218,15 @@ mod tests {
     fn ingest_auth_is_http_returns_true_for_http_variant() {
         use crate::handlers::ingest::{HttpAuthMethod, IngestAuth};
         let keys = nostr::Keys::generate();
+        let tenant = TenantContext::resolved(
+            buzz_core::CommunityId::from_uuid(Uuid::new_v4()),
+            "http-auth.test",
+        );
         let http_auth = IngestAuth::Http {
             pubkey: keys.public_key(),
             scopes: vec![],
             auth_method: HttpAuthMethod::Nip98,
+            principal: test_principal(&tenant, keys.public_key()),
         };
         assert!(
             http_auth.is_http(),
@@ -4061,11 +4238,16 @@ mod tests {
     fn ingest_auth_is_http_returns_false_for_nip42_variant() {
         use crate::handlers::ingest::IngestAuth;
         let keys = nostr::Keys::generate();
+        let tenant = TenantContext::resolved(
+            buzz_core::CommunityId::from_uuid(Uuid::new_v4()),
+            "ws-auth.test",
+        );
         let ws_auth = IngestAuth::Nip42 {
             pubkey: keys.public_key(),
             scopes: vec![],
             channel_ids: None,
             conn_id: uuid::Uuid::new_v4(),
+            principal: test_principal(&tenant, keys.public_key()),
         };
         assert!(
             !ws_auth.is_http(),

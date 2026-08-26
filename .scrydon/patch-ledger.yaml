@@ -61,3 +61,55 @@ patches:
       - path: crates/buzz-provider/src/traits.rs
       - path: crates/buzz-provider/tests/provider_contracts.rs
     conflict_history: []
+  - id: SCRYDON-0003
+    title: Relay-wide provider enforcement and transaction evidence
+    category: extension-seam
+    status: active
+    owner: XavierGeerinck
+    rationale: >-
+      Apply the generic provider contracts before every relay mutation, scoped read,
+      delivery, and managed-agent dispatch while preserving stock behavior. Bind
+      accepted-event evidence to the exact PostgreSQL transaction and close live
+      delivery barriers when centrally supplied revocations become effective.
+    upstream_pr: null
+    removal_condition: >-
+      Remove if upstream accepts equivalent provider gates, transaction-bound event
+      commit hooks, revocation delivery barriers, and managed-agent dispatch seams,
+      or if Scrydon no longer distributes the governed Buzz integration.
+    tests:
+      - cargo test -p buzz-db
+      - cargo test -p buzz-db event_commit_hook_failure_rolls_back_plain_event -- --ignored
+      - cargo test -p buzz-relay provider_gate::tests
+      - cargo test -p buzz-relay provider_revocation
+      - cargo test -p buzz-relay remediation_error_is_structured_and_uses_422
+      - cargo test -p buzz-relay command_commit_hook_failure_rolls_back_event -- --ignored
+      - cargo test -p buzz-relay
+      - cargo clippy -p buzz-relay --all-targets -- -D warnings
+    touched_paths:
+      - path: crates/buzz-db/src/event.rs
+      - path: crates/buzz-db/src/event_commit.rs
+      - path: crates/buzz-db/src/lib.rs
+      - path: crates/buzz-db/src/replaceable.rs
+      - path: crates/buzz-relay/Cargo.toml
+      - path: crates/buzz-relay/src/api/bridge.rs
+      - path: crates/buzz-relay/src/api/gifs.rs
+      - path: crates/buzz-relay/src/api/git/transport.rs
+      - path: crates/buzz-relay/src/api/invites.rs
+      - path: crates/buzz-relay/src/api/media.rs
+      - path: crates/buzz-relay/src/api/operator.rs
+      - path: crates/buzz-relay/src/api/workflows.rs
+      - path: crates/buzz-relay/src/audio/handler.rs
+      - path: crates/buzz-relay/src/conformance/mod.rs
+      - path: crates/buzz-relay/src/connection.rs
+      - path: crates/buzz-relay/src/handlers/auth.rs
+      - path: crates/buzz-relay/src/handlers/command_executor.rs
+      - path: crates/buzz-relay/src/handlers/count.rs
+      - path: crates/buzz-relay/src/handlers/event.rs
+      - path: crates/buzz-relay/src/handlers/ingest.rs
+      - path: crates/buzz-relay/src/handlers/req.rs
+      - path: crates/buzz-relay/src/lib.rs
+      - path: crates/buzz-relay/src/main.rs
+      - path: crates/buzz-relay/src/provider_gate.rs
+      - path: crates/buzz-relay/src/provider_runtime.rs
+      - path: crates/buzz-relay/src/state.rs
+    conflict_history: []

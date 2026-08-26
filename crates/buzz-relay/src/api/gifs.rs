@@ -24,8 +24,10 @@ use serde_json::Value;
 use crate::state::AppState;
 
 use buzz_auth::LimitType;
+use buzz_provider::{Operation, ResourceKind};
 
 use super::{api_error, bridge, internal_error, relay_members};
+use crate::provider_gate::{gate_operation, named_resource, principal_context};
 
 const KLIPY_API_ROOT: &str = "https://api.klipy.com/api/v1/";
 pub(crate) const SEARCH_PATH: &str = "/gifs/search";
@@ -123,6 +125,8 @@ async fn authenticate(
     headers: &HeaderMap,
     path: &str,
     body: &[u8],
+    operation: Operation,
+    resource_kind: ResourceKind,
 ) -> Result<(buzz_core::TenantContext, nostr::PublicKey), (StatusCode, Json<Value>)> {
     let raw_host = headers
         .get(header::HOST)
@@ -137,17 +141,19 @@ async fn authenticate(
             )
         })?;
 
-    let expected_url = bridge::nip98_expected_url(&state.config.relay_url, &tenant, path);
-    let (pubkey, event_id_bytes) = bridge::verify_bridge_auth_with_options(
+    let verified = bridge::authenticate_bridge_request(
+        state,
+        &tenant,
         headers,
         "POST",
-        &expected_url,
+        path,
         Some(body),
         true,
         true,
-    )?;
-    bridge::enforce_http_admission(state, &tenant, &pubkey).await?;
-    bridge::check_nip98_replay(state, &tenant, event_id_bytes).await?;
+        &[buzz_auth::Scope::FilesRead],
+    )
+    .await?;
+    let pubkey = verified.pubkey;
     relay_members::enforce_relay_membership(
         state,
         tenant.community(),
@@ -157,6 +163,29 @@ async fn authenticate(
             .and_then(|value| value.to_str().ok()),
     )
     .await?;
+    let provider_context = principal_context(
+        &verified.principal,
+        bridge::bridge_correlation_id(verified.event_id_bytes),
+        None,
+    );
+    let resource = named_resource(
+        &provider_context,
+        resource_kind,
+        format!("gif:{path}"),
+        None,
+    )
+    .map_err(|error| bridge::provider_api_error(&error))?;
+    gate_operation(
+        state,
+        provider_context,
+        verified.principal,
+        operation,
+        resource,
+        Some(verified.event_id_bytes),
+        "gif_operation_allowed",
+    )
+    .await
+    .map_err(|error| bridge::provider_api_error(&error))?;
 
     Ok((tenant, pubkey))
 }
@@ -269,7 +298,15 @@ pub async fn search(
             "GIF search is not configured",
         ));
     };
-    let (tenant, pubkey) = authenticate(&state, &headers, SEARCH_PATH, &body).await?;
+    let (tenant, pubkey) = authenticate(
+        &state,
+        &headers,
+        SEARCH_PATH,
+        &body,
+        Operation::Search,
+        ResourceKind::Search,
+    )
+    .await?;
     let request: SearchRequest = serde_json::from_slice(&body)
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid GIF search JSON"))?;
     validate_text("query", &request.query, 200, true)?;
@@ -321,7 +358,15 @@ pub async fn share(
             "GIF search is not configured",
         ));
     };
-    authenticate(&state, &headers, SHARE_PATH, &body).await?;
+    authenticate(
+        &state,
+        &headers,
+        SHARE_PATH,
+        &body,
+        Operation::MediaRead,
+        ResourceKind::Media,
+    )
+    .await?;
     let request: ShareRequest = serde_json::from_slice(&body)
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid GIF share JSON"))?;
     validate_text("slug", &request.slug, 200, false)?;

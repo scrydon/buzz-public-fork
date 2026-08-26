@@ -16,6 +16,10 @@ use tracing::{debug, info, warn};
 
 use crate::connection::{AuthState, ConnectionState};
 use crate::protocol::RelayMessage;
+use crate::provider_gate::{
+    authenticate_principal, correlation_from_event, principal_context, resolve_ws_principal,
+    GateError,
+};
 use crate::state::AppState;
 
 /// Extract a NIP-OA `auth` tag from a verified AUTH event and serialize it as
@@ -33,6 +37,20 @@ pub fn extract_auth_tag_json(event: &nostr::Event) -> Option<String> {
         return None; // NIP-OA spec: treat >1 auth tag as no valid auth tag
     }
     serde_json::to_string(first.as_slice()).ok()
+}
+
+async fn reject_provider_auth(conn: &ConnectionState, event_id_hex: &str, error: &GateError) {
+    warn!(
+        conn_id = %conn.conn_id,
+        error = ?error,
+        "authentication rejected at provider gate"
+    );
+    metrics::counter!("buzz_auth_failures_total", "reason" => "provider_denied").increment(1);
+    *conn.auth_state.write().await = AuthState::Failed;
+    let _ = conn.ctrl_tx.try_send(WsMessage::Text(
+        RelayMessage::ok(event_id_hex, false, &error.client_message()).into(),
+    ));
+    conn.cancel.cancel();
 }
 
 /// Handle a NIP-42 AUTH message: verify the challenge response and transition
@@ -85,11 +103,37 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
 
     // Pure NIP-42 verification — crypto only, no DB lookups.
     match auth_svc
-        .verify_auth_event(event, &challenge, &relay_url)
+        .verify_auth_event(event.clone(), &challenge, &relay_url)
         .await
     {
         Ok(mut auth_ctx) => {
             let pubkey = auth_ctx.pubkey;
+            let principal = match resolve_ws_principal(
+                &state,
+                &conn.tenant,
+                conn_id,
+                &event,
+                &auth_ctx,
+            )
+            .await
+            {
+                Ok(principal) => principal,
+                Err(error) => {
+                    reject_provider_auth(&conn, &event_id_hex, &error).await;
+                    return;
+                }
+            };
+
+            // The identity authority may narrow or extend stock Buzz scopes.
+            // Scope parsing is infallible and preserves unknown values.
+            auth_ctx.scopes = principal
+                .scopes
+                .iter()
+                .map(|scope| match scope.as_str().parse() {
+                    Ok(scope) => scope,
+                    Err(never) => match never {},
+                })
+                .collect();
 
             // Community ban gate (NIP-42 seam). Runs immediately after auth
             // verification succeeds and before the allowlist and relay-membership
@@ -274,11 +318,34 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                 }
             }
 
+            let provider_context =
+                principal_context(&principal, correlation_from_event(&event), Some(conn_id));
+            let allowed = match authenticate_principal(
+                &state,
+                provider_context,
+                principal.clone(),
+                Some(event.id.to_bytes()),
+            )
+            .await
+            {
+                Ok(allowed) => allowed,
+                Err(error) => {
+                    reject_provider_auth(&conn, &event_id_hex, &error).await;
+                    return;
+                }
+            };
+            debug!(
+                conn_id = %conn_id,
+                valid_until_unix_ms = ?allowed.valid_until_unix_ms,
+                "authentication allowed by provider"
+            );
+
             info!(conn_id = %conn_id, pubkey = %pubkey.to_hex(), "NIP-42 auth successful");
+            *conn.resolved_principal.write().await = Some(principal.clone());
             *conn.auth_state.write().await = AuthState::Authenticated(auth_ctx);
             state
                 .conn_manager
-                .set_authenticated_pubkey(conn_id, pubkey.to_bytes().to_vec());
+                .set_authenticated_principal(conn_id, principal);
             conn.send(RelayMessage::ok(&event_id_hex, true, ""));
         }
         Err(e) => {

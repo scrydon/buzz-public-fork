@@ -39,6 +39,7 @@ pub async fn handle_command(
     state: &Arc<AppState>,
     event: Event,
     auth: IngestAuth,
+    event_commit_hook: Option<&dyn buzz_db::event_commit::EventCommitHook>,
 ) -> Result<IngestResult, IngestError> {
     // Ensure the authenticated user exists in the users table (foreign key requirement).
     // The old REST handlers did this via extract_auth_context; command executor must do it explicitly.
@@ -63,13 +64,23 @@ pub async fn handle_command(
 
     let kind = event.kind.as_u16() as u32;
     match kind {
-        KIND_DM_OPEN => handle_dm_open(tenant, state, &event, &auth).await,
-        KIND_DM_ADD_MEMBER => handle_dm_add_member(tenant, state, &event, &auth).await,
-        KIND_DM_HIDE => handle_dm_hide(tenant, state, &event, &auth).await,
-        KIND_WORKFLOW_DEF => handle_workflow_def(tenant, state, &event, &auth).await,
-        KIND_WORKFLOW_TRIGGER => handle_workflow_trigger(tenant, state, &event, &auth).await,
-        KIND_APPROVAL_GRANT => handle_approval_grant(tenant, state, &event, &auth).await,
-        KIND_APPROVAL_DENY => handle_approval_deny(tenant, state, &event, &auth).await,
+        KIND_DM_OPEN => handle_dm_open(tenant, state, &event, &auth, event_commit_hook).await,
+        KIND_DM_ADD_MEMBER => {
+            handle_dm_add_member(tenant, state, &event, &auth, event_commit_hook).await
+        }
+        KIND_DM_HIDE => handle_dm_hide(tenant, state, &event, &auth, event_commit_hook).await,
+        KIND_WORKFLOW_DEF => {
+            handle_workflow_def(tenant, state, &event, &auth, event_commit_hook).await
+        }
+        KIND_WORKFLOW_TRIGGER => {
+            handle_workflow_trigger(tenant, state, &event, &auth, event_commit_hook).await
+        }
+        KIND_APPROVAL_GRANT => {
+            handle_approval_grant(tenant, state, &event, &auth, event_commit_hook).await
+        }
+        KIND_APPROVAL_DENY => {
+            handle_approval_deny(tenant, state, &event, &auth, event_commit_hook).await
+        }
         _ => Err(IngestError::Rejected(format!(
             "unknown command kind: {kind}"
         ))),
@@ -104,6 +115,7 @@ async fn persist_command_event(
     tenant: &TenantContext,
     event: &Event,
     channel_id_override: Option<Uuid>,
+    event_commit_hook: Option<&dyn buzz_db::event_commit::EventCommitHook>,
 ) -> Result<PersistResult, IngestError> {
     use buzz_db::replaceable::{ParameterizedReplacePrecondition, ParameterizedReplaceStatus};
 
@@ -159,7 +171,16 @@ async fn persist_command_event(
             })?;
 
         return match result.status {
-            ParameterizedReplaceStatus::Inserted => Ok(PersistResult::Inserted(tx)),
+            ParameterizedReplaceStatus::Inserted => {
+                if let Some(hook) = event_commit_hook {
+                    hook.before_commit(&mut tx, &result.event)
+                        .await
+                        .map_err(|e| {
+                            IngestError::Internal(format!("error: event commit hook: {e}"))
+                        })?;
+                }
+                Ok(PersistResult::Inserted(tx))
+            }
             ParameterizedReplaceStatus::Duplicate => Ok(PersistResult::Duplicate),
             ParameterizedReplaceStatus::Superseded
                 if kind == KIND_WORKFLOW_DEF as i32 && expected_revision.is_some() =>
@@ -184,11 +205,16 @@ async fn persist_command_event(
         };
     }
 
-    let (_, was_inserted) =
+    let (stored_event, was_inserted) =
         buzz_db::event::insert_event_in_transaction(&mut tx, tenant.community(), event, channel_id)
             .await
             .map_err(|e| IngestError::Internal(format!("error: insert event: {e}")))?;
     if was_inserted {
+        if let Some(hook) = event_commit_hook {
+            hook.before_commit(&mut tx, &stored_event)
+                .await
+                .map_err(|e| IngestError::Internal(format!("error: event commit hook: {e}")))?;
+        }
         Ok(PersistResult::Inserted(tx))
     } else {
         Ok(PersistResult::Duplicate)
@@ -299,6 +325,7 @@ async fn handle_dm_open(
     state: &Arc<AppState>,
     event: &Event,
     auth: &IngestAuth,
+    event_commit_hook: Option<&dyn buzz_db::event_commit::EventCommitHook>,
 ) -> Result<IngestResult, IngestError> {
     let self_bytes = auth.pubkey().to_bytes().to_vec();
     let self_hex = hex::encode(&self_bytes);
@@ -333,7 +360,7 @@ async fn handle_dm_open(
     }
 
     // Persist the command event (idempotency) — returns open transaction
-    let tx = match persist_command_event(&state.db, tenant, event, None).await? {
+    let tx = match persist_command_event(&state.db, tenant, event, None, event_commit_hook).await? {
         PersistResult::Duplicate => {
             return Ok(IngestResult {
                 event_id: event.id.to_hex(),
@@ -432,6 +459,7 @@ async fn handle_dm_add_member(
     state: &Arc<AppState>,
     event: &Event,
     auth: &IngestAuth,
+    event_commit_hook: Option<&dyn buzz_db::event_commit::EventCommitHook>,
 ) -> Result<IngestResult, IngestError> {
     let self_bytes = auth.pubkey().to_bytes().to_vec();
 
@@ -494,7 +522,7 @@ async fn handle_dm_add_member(
     }
 
     // Persist the command event — returns open transaction
-    let tx = match persist_command_event(&state.db, tenant, event, None).await? {
+    let tx = match persist_command_event(&state.db, tenant, event, None, event_commit_hook).await? {
         PersistResult::Duplicate => {
             return Ok(IngestResult {
                 event_id: event.id.to_hex(),
@@ -569,6 +597,7 @@ async fn handle_dm_hide(
     state: &Arc<AppState>,
     event: &Event,
     auth: &IngestAuth,
+    event_commit_hook: Option<&dyn buzz_db::event_commit::EventCommitHook>,
 ) -> Result<IngestResult, IngestError> {
     let self_bytes = auth.pubkey().to_bytes().to_vec();
 
@@ -600,7 +629,7 @@ async fn handle_dm_hide(
     }
 
     // Persist the command event — returns open transaction
-    let tx = match persist_command_event(&state.db, tenant, event, None).await? {
+    let tx = match persist_command_event(&state.db, tenant, event, None, event_commit_hook).await? {
         PersistResult::Duplicate => {
             return Ok(IngestResult {
                 event_id: event.id.to_hex(),
@@ -642,6 +671,7 @@ async fn handle_workflow_def(
     state: &Arc<AppState>,
     event: &Event,
     auth: &IngestAuth,
+    event_commit_hook: Option<&dyn buzz_db::event_commit::EventCommitHook>,
 ) -> Result<IngestResult, IngestError> {
     let self_bytes = auth.pubkey().to_bytes().to_vec();
 
@@ -737,7 +767,7 @@ async fn handle_workflow_def(
     let hash = compute_definition_hash(&definition_json_final);
 
     // Persist the command event — returns open transaction
-    let tx = match persist_command_event(&state.db, tenant, event, None).await? {
+    let tx = match persist_command_event(&state.db, tenant, event, None, event_commit_hook).await? {
         PersistResult::Duplicate => {
             return Ok(IngestResult {
                 event_id: event.id.to_hex(),
@@ -816,6 +846,7 @@ async fn handle_workflow_trigger(
     state: &Arc<AppState>,
     event: &Event,
     auth: &IngestAuth,
+    event_commit_hook: Option<&dyn buzz_db::event_commit::EventCommitHook>,
 ) -> Result<IngestResult, IngestError> {
     let self_bytes = auth.pubkey().to_bytes().to_vec();
 
@@ -876,7 +907,15 @@ async fn handle_workflow_trigger(
     // Persist the command event under the workflow channel even though the
     // trigger event itself only carries the workflow UUID. Storing channel
     // triggers as global events leaks workflow IDs to unrelated relay members.
-    let tx = match persist_command_event(&state.db, tenant, event, workflow.channel_id).await? {
+    let tx = match persist_command_event(
+        &state.db,
+        tenant,
+        event,
+        workflow.channel_id,
+        event_commit_hook,
+    )
+    .await?
+    {
         PersistResult::Duplicate => {
             return Ok(IngestResult {
                 event_id: event.id.to_hex(),
@@ -1021,6 +1060,7 @@ async fn handle_approval_grant(
     state: &Arc<AppState>,
     event: &Event,
     auth: &IngestAuth,
+    event_commit_hook: Option<&dyn buzz_db::event_commit::EventCommitHook>,
 ) -> Result<IngestResult, IngestError> {
     let self_bytes = auth.pubkey().to_bytes().to_vec();
     let self_hex = hex::encode(&self_bytes);
@@ -1060,7 +1100,7 @@ async fn handle_approval_grant(
     check_approver_spec(&approval.approver_spec, &self_hex)?;
 
     // Persist the command event — returns open transaction
-    let tx = match persist_command_event(&state.db, tenant, event, None).await? {
+    let tx = match persist_command_event(&state.db, tenant, event, None, event_commit_hook).await? {
         PersistResult::Duplicate => {
             return Ok(IngestResult {
                 event_id: event.id.to_hex(),
@@ -1133,6 +1173,7 @@ async fn handle_approval_deny(
     state: &Arc<AppState>,
     event: &Event,
     auth: &IngestAuth,
+    event_commit_hook: Option<&dyn buzz_db::event_commit::EventCommitHook>,
 ) -> Result<IngestResult, IngestError> {
     let self_bytes = auth.pubkey().to_bytes().to_vec();
     let self_hex = hex::encode(&self_bytes);
@@ -1171,7 +1212,7 @@ async fn handle_approval_deny(
     check_approver_spec(&approval.approver_spec, &self_hex)?;
 
     // Persist the command event — returns open transaction
-    let tx = match persist_command_event(&state.db, tenant, event, None).await? {
+    let tx = match persist_command_event(&state.db, tenant, event, None, event_commit_hook).await? {
         PersistResult::Duplicate => {
             return Ok(IngestResult {
                 event_id: event.id.to_hex(),
@@ -1370,6 +1411,22 @@ mod tests {
     use super::*;
     use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 
+    struct RejectingCommitHook;
+
+    impl buzz_db::event_commit::EventCommitHook for RejectingCommitHook {
+        fn before_commit<'a>(
+            &'a self,
+            _tx: &'a mut sqlx::Transaction<'_, sqlx::Postgres>,
+            _event: &'a buzz_core::StoredEvent,
+        ) -> buzz_db::event_commit::EventCommitFuture<'a> {
+            Box::pin(async {
+                Err(buzz_db::DbError::AccessDenied(
+                    "injected command commit hook failure".into(),
+                ))
+            })
+        }
+    }
+
     async fn persistence_test_context() -> (buzz_db::Db, TenantContext) {
         let url = std::env::var("BUZZ_TEST_DATABASE_URL")
             .or_else(|_| std::env::var("DATABASE_URL"))
@@ -1419,6 +1476,9 @@ mod tests {
     fn rejection_message(result: Result<Option<Vec<u8>>, IngestError>) -> String {
         match result {
             Err(IngestError::Rejected(message)) => message,
+            Err(IngestError::RemediationRequired { public_message, .. }) => {
+                panic!("unexpected remediation requirement: {public_message:?}")
+            }
             Err(IngestError::AuthFailed(message)) => panic!("unexpected auth failure: {message}"),
             Err(IngestError::Internal(message)) => panic!("unexpected internal failure: {message}"),
             Ok(_) => panic!("expected revision parsing to fail"),
@@ -1467,6 +1527,33 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
+    async fn command_commit_hook_failure_rolls_back_event() {
+        let (db, tenant) = persistence_test_context().await;
+        let event = EventBuilder::new(Kind::Custom(KIND_DM_HIDE as u16), "")
+            .sign_with_keys(&Keys::generate())
+            .expect("command event");
+        let hook = RejectingCommitHook;
+
+        let error = match persist_command_event(&db, &tenant, &event, None, Some(&hook)).await {
+            Err(error) => error,
+            Ok(_) => panic!("rejecting commit hook must abort command persistence"),
+        };
+        assert!(matches!(
+            error,
+            IngestError::Internal(ref message)
+                if message.contains("injected command commit hook failure")
+        ));
+        assert!(
+            db.get_event_by_id(tenant.community(), event.id.as_bytes())
+                .await
+                .expect("query rejected command event")
+                .is_none(),
+            "command event must roll back with its commit hook"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
     async fn workflow_persistence_preserves_replays_and_rejects_dominated_cas_updates() {
         let (db, tenant) = persistence_test_context().await;
         let keys = Keys::generate();
@@ -1482,18 +1569,18 @@ mod tests {
             Some(&missing_revision),
             "missing-revision",
         );
-        let error = match persist_command_event(&db, &tenant, &missing_revision_update, None).await
-        {
-            Err(error) => error,
-            Ok(_) => panic!("missing revision must not create a workflow"),
-        };
+        let error =
+            match persist_command_event(&db, &tenant, &missing_revision_update, None, None).await {
+                Err(error) => error,
+                Ok(_) => panic!("missing revision must not create a workflow"),
+            };
         assert!(matches!(
             error,
             IngestError::Rejected(ref message)
                 if message == "conflict: workflow revision does not exist"
         ));
 
-        let PersistResult::Inserted(tx) = persist_command_event(&db, &tenant, &create, None)
+        let PersistResult::Inserted(tx) = persist_command_event(&db, &tenant, &create, None, None)
             .await
             .expect("persist create")
         else {
@@ -1501,7 +1588,7 @@ mod tests {
         };
         tx.commit().await.expect("commit create");
         assert!(matches!(
-            persist_command_event(&db, &tenant, &create, None)
+            persist_command_event(&db, &tenant, &create, None, None)
                 .await
                 .expect("replay create"),
             PersistResult::Duplicate
@@ -1533,7 +1620,7 @@ mod tests {
             .find(|candidate| candidate.id.as_bytes() > update.id.as_bytes())
             .expect("find same-second CAS-matching update dominated by current head");
 
-        let PersistResult::Inserted(tx) = persist_command_event(&db, &tenant, &update, None)
+        let PersistResult::Inserted(tx) = persist_command_event(&db, &tenant, &update, None, None)
             .await
             .expect("persist update")
         else {
@@ -1541,7 +1628,7 @@ mod tests {
         };
         tx.commit().await.expect("commit update");
         assert!(matches!(
-            persist_command_event(&db, &tenant, &update, None)
+            persist_command_event(&db, &tenant, &update, None, None)
                 .await
                 .expect("replay update"),
             PersistResult::Duplicate
@@ -1554,17 +1641,18 @@ mod tests {
             Some(&create_revision),
             "stale-revision",
         );
-        let error = match persist_command_event(&db, &tenant, &stale_revision_update, None).await {
-            Err(error) => error,
-            Ok(_) => panic!("stale revision must not replace the current workflow"),
-        };
+        let error =
+            match persist_command_event(&db, &tenant, &stale_revision_update, None, None).await {
+                Err(error) => error,
+                Ok(_) => panic!("stale revision must not replace the current workflow"),
+            };
         assert!(matches!(
             error,
             IngestError::Rejected(ref message)
                 if message == "conflict: workflow changed since it was loaded"
         ));
 
-        let error = match persist_command_event(&db, &tenant, &dominated_update, None).await {
+        let error = match persist_command_event(&db, &tenant, &dominated_update, None, None).await {
             Err(error) => error,
             Ok(_) => panic!("distinct dominated CAS update must not report duplicate success"),
         };
@@ -1603,7 +1691,7 @@ mod tests {
         tx.commit().await.expect("commit legacy seed");
 
         assert!(matches!(
-            persist_command_event(&db, &tenant, &legacy, None)
+            persist_command_event(&db, &tenant, &legacy, None, None)
                 .await
                 .expect("exact legacy replay must remain idempotent"),
             PersistResult::Duplicate
@@ -1616,7 +1704,7 @@ mod tests {
             Some("not-hex"),
             "distinct-malformed",
         );
-        let error = match persist_command_event(&db, &tenant, &distinct, None).await {
+        let error = match persist_command_event(&db, &tenant, &distinct, None, None).await {
             Err(error) => error,
             Ok(_) => panic!("distinct malformed revision must remain rejected"),
         };

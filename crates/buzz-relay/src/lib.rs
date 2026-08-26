@@ -4,6 +4,8 @@
 
 mod admission;
 mod build_info;
+mod provider_gate;
+pub mod provider_runtime;
 
 /// REST API route handlers.
 pub mod api;

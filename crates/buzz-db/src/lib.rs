@@ -42,6 +42,8 @@ pub mod dm;
 pub mod error;
 /// Event storage and retrieval.
 pub mod event;
+/// Transaction-bound extension point for newly committed events.
+pub mod event_commit;
 /// Home feed queries.
 pub mod feed;
 /// Git repository name registry (NIP-34 kind:30617).
@@ -1722,12 +1724,32 @@ impl Db {
         channel_id: Option<Uuid>,
         thread_meta: Option<event::ThreadMetadataParams<'_>>,
     ) -> Result<(StoredEvent, bool)> {
-        let result = event::insert_event_with_thread_metadata(
+        self.insert_event_with_thread_metadata_and_hook(
+            community_id,
+            event,
+            channel_id,
+            thread_meta,
+            None,
+        )
+        .await
+    }
+
+    /// Atomically insert an event, thread metadata, and optional commit-hook work.
+    pub async fn insert_event_with_thread_metadata_and_hook(
+        &self,
+        community_id: CommunityId,
+        event: &nostr::Event,
+        channel_id: Option<Uuid>,
+        thread_meta: Option<event::ThreadMetadataParams<'_>>,
+        commit_hook: Option<&dyn event_commit::EventCommitHook>,
+    ) -> Result<(StoredEvent, bool)> {
+        let result = event::insert_event_with_thread_metadata_and_hook(
             &self.pool,
             community_id,
             event,
             channel_id,
             thread_meta,
+            commit_hook,
         )
         .await?;
         if result.1 {
@@ -1754,7 +1776,33 @@ impl Db {
         actor_pubkey: &[u8],
         emoji: &str,
     ) -> Result<event::ReactionEventInsertOutcome> {
-        let outcome = event::insert_reaction_event_with_thread_metadata(
+        self.insert_reaction_event_with_thread_metadata_and_hook(
+            community_id,
+            event,
+            channel_id,
+            thread_meta,
+            target_event_id,
+            actor_pubkey,
+            emoji,
+            None,
+        )
+        .await
+    }
+
+    /// Atomically insert a reaction, its event, and optional commit-hook work.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_reaction_event_with_thread_metadata_and_hook(
+        &self,
+        community_id: CommunityId,
+        event: &nostr::Event,
+        channel_id: Option<Uuid>,
+        thread_meta: Option<event::ThreadMetadataParams<'_>>,
+        target_event_id: &[u8],
+        actor_pubkey: &[u8],
+        emoji: &str,
+        commit_hook: Option<&dyn event_commit::EventCommitHook>,
+    ) -> Result<event::ReactionEventInsertOutcome> {
+        let outcome = event::insert_reaction_event_with_thread_metadata_and_hook(
             &self.pool,
             community_id,
             event,
@@ -1763,6 +1811,7 @@ impl Db {
             target_event_id,
             actor_pubkey,
             emoji,
+            commit_hook,
         )
         .await?;
         if let event::ReactionEventInsertOutcome::Inserted {
@@ -4341,6 +4390,25 @@ impl Db {
         event: &nostr::Event,
         channel_id: Option<Uuid>,
     ) -> Result<(StoredEvent, bool)> {
+        self.replace_addressable_event_with_commit_hook(community_id, event, channel_id, None)
+            .await
+    }
+
+    /// Atomically replace an addressable event and run optional work before commit.
+    ///
+    /// The hook runs only when the incoming event becomes the live head. Its
+    /// failure rolls back both the replacement and mention indexing.
+    #[datastore_span(
+        name = "replace_addressable_event_with_commit_hook",
+        system = "postgresql"
+    )]
+    pub async fn replace_addressable_event_with_commit_hook(
+        &self,
+        community_id: CommunityId,
+        event: &nostr::Event,
+        channel_id: Option<Uuid>,
+        commit_hook: Option<&dyn event_commit::EventCommitHook>,
+    ) -> Result<(StoredEvent, bool)> {
         let kind_i32 = buzz_core::kind::event_kind_i32(event);
         let pubkey_bytes = event.pubkey.to_bytes();
         let created_at_secs = event.created_at.as_secs() as i64;
@@ -4461,12 +4529,13 @@ impl Db {
         // new event and restore the previously-live event.
         crate::insert_mentions_in_transaction(&mut tx, community_id, event, channel_id).await?;
 
+        let stored_event =
+            StoredEvent::with_received_at(event.clone(), received_at, channel_id, true);
+        event_commit::run_event_commit_hook(commit_hook, &mut tx, &stored_event, true).await?;
+
         tx.commit().await?;
 
-        Ok((
-            StoredEvent::with_received_at(event.clone(), received_at, channel_id, true),
-            true,
-        ))
+        Ok((stored_event, true))
             })
             .await
     }
@@ -4741,6 +4810,7 @@ fn parse_api_token_row(row: sqlx::postgres::PgRow) -> Result<ApiTokenRecord> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event_commit::{EventCommitFuture, EventCommitHook};
     use buzz_core::CommunityId;
     use sqlx::postgres::PgPoolOptions;
     use sqlx::{Acquire, PgPool};
@@ -4767,6 +4837,64 @@ mod tests {
             .await
             .expect("insert community");
         id
+    }
+
+    struct RejectingCommitHook;
+
+    impl EventCommitHook for RejectingCommitHook {
+        fn before_commit<'a>(
+            &'a self,
+            _tx: &'a mut sqlx::Transaction<'_, sqlx::Postgres>,
+            _event: &'a StoredEvent,
+        ) -> EventCommitFuture<'a> {
+            Box::pin(async {
+                Err(DbError::AccessDenied(
+                    "injected event commit hook failure".to_string(),
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn event_commit_hook_failure_rolls_back_plain_event() {
+        use nostr::{EventBuilder, Keys, Kind};
+
+        let admin = PgPool::connect(&admin_url().await)
+            .await
+            .expect("connect admin");
+        let (pool, scratch_name) = create_scratch_db(&admin, "event_commit_hook").await;
+        let db = Db::from_pool(pool.clone());
+        let community_uuid = make_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let event = EventBuilder::new(Kind::TextNote, "must roll back")
+            .sign_with_keys(&Keys::generate())
+            .expect("sign event");
+
+        let error = db
+            .insert_event_with_thread_metadata_and_hook(
+                community,
+                &event,
+                None,
+                None,
+                Some(&RejectingCommitHook),
+            )
+            .await
+            .expect_err("hook failure must reject event transaction");
+        assert!(error
+            .to_string()
+            .contains("injected event commit hook failure"));
+
+        let stored: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM events WHERE community_id = $1 AND id = $2")
+                .bind(community_uuid)
+                .bind(event.id.as_bytes().as_slice())
+                .fetch_one(&pool)
+                .await
+                .expect("count rolled-back event");
+        assert_eq!(stored, 0);
+
+        drop_scratch_db(&admin, pool, &scratch_name).await;
     }
 
     #[tokio::test]

@@ -403,3 +403,23 @@ fn malformed_version_and_tenant_bindings_fail_closed() {
     };
     assert!(selector.validate().is_err());
 }
+
+#[test]
+fn remediation_decision_is_versioned_and_structured() {
+    let decision = ContentAdmissionDecision::Remediate {
+        version: CONTRACT_VERSION,
+        decision_id: value("dlp-remediation-1"),
+        code: value("remove_secret"),
+        public_message: value("Remove the secret and sign a new event"),
+    };
+
+    decision.validate_version().unwrap();
+    let encoded = serde_json::to_value(&decision).unwrap();
+    assert_eq!(encoded["effect"], "remediate");
+    assert_eq!(encoded["code"], "remove_secret");
+    assert_eq!(encoded["decision_id"], "dlp-remediation-1");
+    assert_eq!(
+        serde_json::from_value::<ContentAdmissionDecision>(encoded).unwrap(),
+        decision
+    );
+}

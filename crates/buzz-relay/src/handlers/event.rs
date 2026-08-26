@@ -1,6 +1,9 @@
 //! EVENT handler — WS dispatcher → ingest pipeline → fan-out.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use axum::body::Bytes;
 use tracing::{debug, error, info, warn};
@@ -17,11 +20,19 @@ use buzz_core::observer::{
 use buzz_core::tenant::TenantContext;
 use buzz_core::verification::verify_event;
 use buzz_core::CommunityId;
+use buzz_provider::{
+    AgentDispatchRequest, AgentDispatchResult, BoundedVec, DecisionEffect, Operation, PrincipalId,
+    ResolvedPrincipal, MAX_DISPATCH_AGENTS,
+};
 use buzz_pubsub::EventTopic;
 use nostr::{Event, PublicKey};
 
 use crate::connection::{AuthState, ConnectionState};
 use crate::protocol::RelayMessage;
+use crate::provider_gate::{
+    correlation_from_event, event_resource, gate_operation, principal_context, record_outcome,
+    remediation_client_message, GateError,
+};
 use crate::state::AppState;
 
 use super::ingest::{reject_with_transport, IngestAuth, IngestError};
@@ -94,6 +105,100 @@ where
         }
     }
     drop_count
+}
+
+async fn filter_provider_delivery(
+    state: &AppState,
+    community_id: CommunityId,
+    stored_event: &StoredEvent,
+    matches: Vec<(crate::subscription::ConnId, crate::subscription::SubId)>,
+) -> Vec<(crate::subscription::ConnId, crate::subscription::SubId)> {
+    let mut allowed = Vec::with_capacity(matches.len());
+    for (conn_id, sub_id) in matches {
+        if provider_delivery_allowed(state, community_id, stored_event, conn_id).await {
+            allowed.push((conn_id, sub_id));
+        }
+    }
+    allowed
+}
+
+/// Applies the final principal/revocation/policy gate to one concrete delivery.
+pub(crate) async fn provider_delivery_allowed(
+    state: &AppState,
+    community_id: CommunityId,
+    stored_event: &StoredEvent,
+    conn_id: crate::subscription::ConnId,
+) -> bool {
+    let Some(principal) = state.conn_manager.principal_for_conn(conn_id) else {
+        return false;
+    };
+    provider_delivery_allowed_for_principal(
+        state,
+        community_id,
+        stored_event,
+        &principal,
+        Some(conn_id),
+    )
+    .await
+}
+
+/// Applies the final delivery gate for an already resolved HTTP or WebSocket principal.
+pub(crate) async fn provider_delivery_allowed_for_principal(
+    state: &AppState,
+    community_id: CommunityId,
+    stored_event: &StoredEvent,
+    principal: &ResolvedPrincipal,
+    connection_id: Option<crate::subscription::ConnId>,
+) -> bool {
+    match gate_provider_delivery_for_principal(
+        state,
+        community_id,
+        stored_event,
+        principal,
+        connection_id,
+    )
+    .await
+    {
+        Ok(()) => true,
+        Err(error) => {
+            warn!(?connection_id, error = ?error, "delivery rejected at provider gate");
+            if let (GateError::Revoked { .. }, Some(conn_id)) = (&error, connection_id) {
+                state.conn_manager.cancel_connection(conn_id).await;
+            }
+            false
+        }
+    }
+}
+
+/// Returns structured delivery-gate failures for HTTP paths that must
+/// distinguish a policy denial from provider unavailability.
+pub(crate) async fn gate_provider_delivery_for_principal(
+    state: &AppState,
+    community_id: CommunityId,
+    stored_event: &StoredEvent,
+    principal: &ResolvedPrincipal,
+    connection_id: Option<crate::subscription::ConnId>,
+) -> Result<(), GateError> {
+    if principal.community_id != *community_id.as_uuid() {
+        return Err(GateError::InvalidContext);
+    }
+    let context = principal_context(
+        principal,
+        correlation_from_event(&stored_event.event),
+        connection_id,
+    );
+    let resource = event_resource(&context, &stored_event.event, stored_event.channel_id)?;
+    gate_operation(
+        state,
+        context,
+        principal.clone(),
+        Operation::Delivery,
+        resource,
+        Some(stored_event.event.id.to_bytes()),
+        "delivery_allowed",
+    )
+    .await?;
+    Ok(())
 }
 
 /// Drop recipients without access before fan-out on a private channel.
@@ -175,7 +280,7 @@ pub async fn filter_fanout_by_access(
     };
 
     let Some(channel_id) = stored_event.channel_id else {
-        return matches;
+        return filter_provider_delivery(state, community_id, stored_event, matches).await;
     };
     // Fence 3 (§4.8 phase-2): the threaded value is used only when it was
     // resolved under exactly this (community_id, channel_id); anything else
@@ -192,7 +297,9 @@ pub async fn filter_fanout_by_access(
         }
     };
     match visibility {
-        Ok(v) if v != "private" => return matches,
+        Ok(v) if v != "private" => {
+            return filter_provider_delivery(state, community_id, stored_event, matches).await;
+        }
         Ok(_) => {}
         Err(e) => {
             // Fail closed: if we cannot determine visibility, do not leak a
@@ -218,7 +325,7 @@ pub async fn filter_fanout_by_access(
             }
         }
     }
-    allowed
+    filter_provider_delivery(state, community_id, stored_event, allowed).await
 }
 
 /// Deliver one event to this relay's local subscribers through the access gate.
@@ -337,6 +444,186 @@ pub async fn fan_out_pubsub_event(state: &Arc<AppState>, channel_event: buzz_pub
     }
 }
 
+async fn dispatch_managed_agent_mentions(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    stored_event: &StoredEvent,
+    principal: ResolvedPrincipal,
+) {
+    let kind = event_kind_u32(&stored_event.event);
+    if !matches!(
+        kind,
+        buzz_core::kind::KIND_STREAM_MESSAGE
+            | buzz_core::kind::KIND_STREAM_MESSAGE_V2
+            | buzz_core::kind::KIND_FORUM_POST
+            | buzz_core::kind::KIND_FORUM_COMMENT
+    ) {
+        return;
+    }
+
+    let mut seen = HashSet::new();
+    let candidates = stored_event
+        .event
+        .tags
+        .iter()
+        .filter_map(|tag| {
+            let parts = tag.as_slice();
+            if parts.first().map(String::as_str) != Some("p") {
+                return None;
+            }
+            let value = parts.get(1)?;
+            let decoded = hex::decode(value).ok()?;
+            let pubkey = <[u8; 32]>::try_from(decoded.as_slice()).ok()?;
+            seen.insert(pubkey).then_some(pubkey)
+        })
+        .collect::<Vec<_>>();
+
+    use futures_util::stream::{self, StreamExt};
+    let mut lookups = stream::iter(candidates.into_iter().map(|pubkey| {
+        let db = state.db.clone();
+        async move {
+            let policy = db
+                .get_agent_channel_policy(tenant.community(), &pubkey)
+                .await;
+            (pubkey, policy)
+        }
+    }))
+    .buffered(8);
+    let mut targets = Vec::new();
+    while let Some((pubkey, lookup)) = lookups.next().await {
+        match lookup {
+            Ok(Some((_, Some(_)))) => {
+                let identifier = format!("nostr:{}", hex::encode(pubkey));
+                let Ok(principal_id) = PrincipalId::new(identifier) else {
+                    warn!("managed-agent principal identifier exceeded provider bound");
+                    return;
+                };
+                targets.push(principal_id);
+                if targets.len() > MAX_DISPATCH_AGENTS {
+                    warn!(
+                        event_id = %stored_event.event.id,
+                        "accepted event mentions more managed agents than the dispatch contract permits"
+                    );
+                    metrics::counter!("buzz_provider_agent_dispatch_total", "outcome" => "too_many_targets")
+                        .increment(1);
+                    return;
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                warn!(%error, "managed-agent mention lookup failed");
+                metrics::counter!("buzz_provider_agent_dispatch_total", "outcome" => "lookup_error")
+                    .increment(1);
+                return;
+            }
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    let Ok(managed_agents) = BoundedVec::new(targets) else {
+        return;
+    };
+    let context = principal_context(
+        &principal,
+        correlation_from_event(&stored_event.event),
+        None,
+    );
+    let resource = match event_resource(&context, &stored_event.event, stored_event.channel_id) {
+        Ok(resource) => resource,
+        Err(error) => {
+            warn!(error = ?error, "managed-agent dispatch resource rejected");
+            return;
+        }
+    };
+    if let Err(error) = gate_operation(
+        state,
+        context.clone(),
+        principal.clone(),
+        Operation::AgentDispatch,
+        resource.clone(),
+        Some(stored_event.event.id.to_bytes()),
+        "agent_dispatch_allowed",
+    )
+    .await
+    {
+        warn!(error = ?error, "managed-agent dispatch denied");
+        metrics::counter!("buzz_provider_agent_dispatch_total", "outcome" => "denied").increment(1);
+        return;
+    }
+
+    let result = state
+        .providers
+        .agent_dispatch
+        .dispatch(&AgentDispatchRequest {
+            context: context.clone(),
+            principal: principal.clone(),
+            resource: resource.clone(),
+            event: Arc::new(stored_event.event.clone()),
+            managed_agents,
+        })
+        .await;
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            warn!(%error, "managed-agent dispatch provider failed");
+            metrics::counter!("buzz_provider_agent_dispatch_total", "outcome" => "provider_error")
+                .increment(1);
+            return;
+        }
+    };
+    if let Err(error) = result.validate_version() {
+        warn!(%error, "managed-agent dispatch returned an invalid version");
+        return;
+    }
+    match result {
+        AgentDispatchResult::Ignored { .. } => {
+            metrics::counter!("buzz_provider_agent_dispatch_total", "outcome" => "ignored")
+                .increment(1);
+        }
+        AgentDispatchResult::Accepted { dispatch_id, .. } => {
+            if let Err(error) = record_outcome(
+                state,
+                context,
+                principal.principal_id,
+                Operation::AgentDispatch,
+                resource,
+                DecisionEffect::Accepted,
+                dispatch_id,
+                Some(stored_event.event.id.to_bytes()),
+                "agent_dispatched",
+            )
+            .await
+            {
+                warn!(error = ?error, "managed-agent dispatch outcome recording failed");
+            }
+            metrics::counter!("buzz_provider_agent_dispatch_total", "outcome" => "accepted")
+                .increment(1);
+        }
+        AgentDispatchResult::Rejected {
+            decision_id, code, ..
+        } => {
+            if let Err(error) = record_outcome(
+                state,
+                context,
+                principal.principal_id,
+                Operation::AgentDispatch,
+                resource,
+                DecisionEffect::Rejected,
+                decision_id,
+                Some(stored_event.event.id.to_bytes()),
+                code.as_str(),
+            )
+            .await
+            {
+                warn!(error = ?error, "managed-agent rejection recording failed");
+            }
+            metrics::counter!("buzz_provider_agent_dispatch_total", "outcome" => "rejected")
+                .increment(1);
+        }
+    }
+}
+
 /// Schedule post-commit delivery/side effects for a stored event.
 ///
 /// This intentionally returns after only the bounded audit enqueue has completed:
@@ -352,6 +639,50 @@ pub(crate) async fn dispatch_persistent_event(
     stored_event: &StoredEvent,
     kind_u32: u32,
     actor_pubkey_hex: &str,
+    threaded_visibility: Option<crate::state::ThreadedChannelVisibility>,
+) -> usize {
+    schedule_persistent_event(
+        tenant,
+        state,
+        stored_event,
+        kind_u32,
+        actor_pubkey_hex,
+        None,
+        threaded_visibility,
+    )
+    .await
+}
+
+/// Schedules post-commit work with the author principal needed for agent dispatch.
+pub(crate) async fn dispatch_persistent_event_as_principal(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    stored_event: &StoredEvent,
+    kind_u32: u32,
+    actor_pubkey_hex: &str,
+    principal: ResolvedPrincipal,
+    threaded_visibility: Option<crate::state::ThreadedChannelVisibility>,
+) -> usize {
+    schedule_persistent_event(
+        tenant,
+        state,
+        stored_event,
+        kind_u32,
+        actor_pubkey_hex,
+        Some(principal),
+        threaded_visibility,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn schedule_persistent_event(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    stored_event: &StoredEvent,
+    kind_u32: u32,
+    actor_pubkey_hex: &str,
+    principal: Option<ResolvedPrincipal>,
     threaded_visibility: Option<crate::state::ThreadedChannelVisibility>,
 ) -> usize {
     let event_id_hex = stored_event.event.id.to_hex();
@@ -379,6 +710,7 @@ pub(crate) async fn dispatch_persistent_event(
             kind_u32,
             &actor_pubkey_hex,
             false,
+            principal,
             threaded_visibility,
         )
         .await;
@@ -393,6 +725,7 @@ pub(crate) async fn dispatch_persistent_event(
 }
 
 /// Run post-commit delivery/side effects for a stored event.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_persistent_event_inner(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -400,6 +733,7 @@ async fn dispatch_persistent_event_inner(
     kind_u32: u32,
     actor_pubkey_hex: &str,
     enqueue_audit: bool,
+    principal: Option<ResolvedPrincipal>,
     threaded_visibility: Option<crate::state::ThreadedChannelVisibility>,
 ) -> usize {
     // No `crate::conformance` emit here — the spec doesn't have a
@@ -409,6 +743,10 @@ async fn dispatch_persistent_event_inner(
     // surfaces as `ReadMessageRows` observations on the subscriber side
     // (read seam in req.rs, emitted by the held-back read-seam diff).
     let event_id_hex = stored_event.event.id.to_hex();
+
+    if let Some(principal) = principal {
+        dispatch_managed_agent_mentions(tenant, state, stored_event, principal).await;
+    }
 
     let topic = match stored_event.channel_id {
         Some(channel_id) => EventTopic::Channel(channel_id),
@@ -652,6 +990,19 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
             }
         }
     };
+    let principal = match conn.resolved_principal.read().await.clone() {
+        Some(principal) => principal,
+        None => {
+            reject("auth");
+            conn.send(RelayMessage::ok(
+                &event_id_hex,
+                false,
+                "auth-required: identity context unavailable",
+            ));
+            conn.cancel.cancel();
+            return;
+        }
+    };
 
     // Must run before both ephemeral and persistent branches. Persistent
     // events get a second check inside ingest_event() (step 3), but
@@ -687,7 +1038,7 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
             ));
             return;
         }
-        handle_agent_observer_event(event, conn_id, &event_id_hex, conn, state).await;
+        handle_agent_observer_event(event, conn_id, &event_id_hex, principal, conn, state).await;
         return;
     }
 
@@ -735,6 +1086,7 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
             conn_id,
             pubkey_bytes,
             auth_pubkey,
+            principal,
             Arc::clone(&conn),
             state,
         )
@@ -756,6 +1108,7 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
         scopes,
         channel_ids,
         conn_id,
+        principal,
     };
 
     match super::ingest::ingest_event(&state, &conn.tenant, event, ingest_auth).await {
@@ -782,6 +1135,14 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
             // Sanitize internal errors — don't leak DB/system details over WS.
             let (msg, reason) = match &e {
                 IngestError::Rejected(m) => (m.clone(), "invalid"),
+                IngestError::RemediationRequired {
+                    decision_id,
+                    code,
+                    public_message,
+                } => (
+                    remediation_client_message(decision_id, code, public_message),
+                    "restricted",
+                ),
                 IngestError::AuthFailed(m) => (m.clone(), "auth"),
                 IngestError::Internal(_) => ("error: internal server error".to_string(), "error"),
             };
@@ -797,6 +1158,7 @@ async fn handle_ephemeral_event(
     conn_id: uuid::Uuid,
     pubkey_bytes: Vec<u8>,
     auth_pubkey: nostr::PublicKey,
+    principal: buzz_provider::ResolvedPrincipal,
     conn: Arc<ConnectionState>,
     state: Arc<AppState>,
 ) -> Result<(), String> {
@@ -809,6 +1171,25 @@ async fn handle_ephemeral_event(
         Ok(Err(e)) => return Err(format!("invalid: {e}")),
         Err(_) => return Err("error: internal error".to_string()),
     }
+
+    let channel_id = super::ingest::extract_channel_id(&event);
+    let provider_context =
+        principal_context(&principal, correlation_from_event(&event), Some(conn_id));
+    let provider_resource = event_resource(&provider_context, &event, channel_id)
+        .map_err(|error| error.client_message())?;
+    let (_, admitted) = crate::provider_gate::gate_event_write(
+        &state,
+        provider_context,
+        principal,
+        provider_resource,
+        Arc::new(event.clone()),
+    )
+    .await
+    .map_err(|error| error.client_message())?;
+    debug!(
+        classifications = admitted.classifications.len(),
+        "ephemeral event admitted by provider gates"
+    );
 
     // Special handling for presence events (kind:20001).
     if event_kind_u32(&event) == KIND_PRESENCE_UPDATE {
@@ -847,7 +1228,7 @@ async fn handle_ephemeral_event(
     }
 
     // Check channel membership before publishing other ephemeral events.
-    if let Some(ch_id) = super::ingest::extract_channel_id(&event) {
+    if let Some(ch_id) = channel_id {
         super::ingest::check_channel_membership(&conn.tenant, &state, ch_id, &pubkey_bytes, None)
             .await?;
 
@@ -953,6 +1334,7 @@ async fn handle_agent_observer_event(
     event: Event,
     conn_id: uuid::Uuid,
     event_id_hex: &str,
+    principal: ResolvedPrincipal,
     conn: Arc<ConnectionState>,
     state: Arc<AppState>,
 ) {
@@ -1057,6 +1439,41 @@ async fn handle_agent_observer_event(
             false,
             "restricted: observer frame is not authorized for this agent owner",
         ));
+        return;
+    }
+
+    let provider_context =
+        principal_context(&principal, correlation_from_event(&event), Some(conn_id));
+    let provider_resource = match event_resource(&provider_context, &event, None) {
+        Ok(resource) => resource,
+        Err(error) => {
+            reject("invalid");
+            conn.send(RelayMessage::ok(
+                event_id_hex,
+                false,
+                &error.client_message(),
+            ));
+            return;
+        }
+    };
+    if let Err(error) = crate::provider_gate::gate_event_write(
+        &state,
+        provider_context,
+        principal,
+        provider_resource,
+        Arc::new(event.clone()),
+    )
+    .await
+    {
+        reject("restricted");
+        conn.send(RelayMessage::ok(
+            event_id_hex,
+            false,
+            &error.client_message(),
+        ));
+        if matches!(error, GateError::Revoked { .. }) {
+            conn.cancel.cancel();
+        }
         return;
     }
 
@@ -1404,6 +1821,7 @@ mod tests {
                     agent_owner_pubkey: None,
                 },
             )),
+            resolved_principal: RwLock::new(None),
             subscriptions: Arc::new(Mutex::new(HashMap::new())),
             send_tx,
             ctrl_tx,
@@ -1411,11 +1829,31 @@ mod tests {
             backpressure_count: Arc::new(AtomicU8::new(0)),
             grace_limit: 3,
         });
+        let principal = buzz_provider::ResolvedPrincipal {
+            version: buzz_provider::CONTRACT_VERSION,
+            community_id: *community_b.as_uuid(),
+            tenant_host: buzz_provider::TenantHost::new("b.example").expect("tenant host"),
+            principal_id: buzz_provider::PrincipalId::new(format!(
+                "nostr:{}",
+                agent.public_key().to_hex()
+            ))
+            .expect("principal id"),
+            subject_id: buzz_provider::SubjectId::new("observer-test").expect("subject id"),
+            actor_kind: buzz_provider::ActorKind::Agent,
+            verified_pubkey: agent.public_key().to_bytes(),
+            scopes: buzz_provider::BoundedVec::default(),
+            session_id: None,
+            session_generation: 0,
+            device_generation: 0,
+            member_generation: 0,
+            valid_until_unix_ms: None,
+        };
 
         super::handle_agent_observer_event(
             event.clone(),
             conn.conn_id,
             &event.id.to_hex(),
+            principal,
             conn,
             state,
         )
@@ -1492,7 +1930,7 @@ mod tests {
                 state,
                 sub_id,
                 Filter::new().kind(Kind::Custom(KIND_PRESENCE_UPDATE as u16)),
-                None,
+                Some(vec![3u8; 32]),
             )
         }
 
@@ -1814,6 +2252,7 @@ mod tests {
                 &actor_hex,
                 true,
                 None,
+                None,
             )
             .await;
 
@@ -1916,6 +2355,7 @@ mod tests {
                 &actor_hex,
                 true,
                 None,
+                None,
             )
             .await;
             super::super::dispatch_persistent_event_inner(
@@ -1925,6 +2365,7 @@ mod tests {
                 KIND_PRESENCE_UPDATE,
                 &actor_hex,
                 true,
+                None,
                 None,
             )
             .await;
@@ -2152,9 +2593,9 @@ mod tests {
             state
                 .channel_visibility_cache
                 .insert((community_id, channel_id), "open".to_string());
-            // A connection with no authenticated pubkey would be dropped on a
-            // private channel; on open it must pass untouched.
-            let conn = register_conn(&state, None);
+            // Open-channel visibility bypasses membership checks, but the
+            // provider delivery gate still requires an authenticated principal.
+            let conn = register_conn(&state, Some(vec![3u8; 32]));
             let matches = vec![(conn, "s".to_string())];
             let out = filter_fanout_by_access(
                 &state,
@@ -2269,7 +2710,8 @@ mod tests {
                 visibility: "open".to_string(),
             };
 
-            // Unauthenticated conn: kept on open, dropped on private.
+            // Unauthenticated conn: kept on open by the legacy visibility
+            // filter, then denied by the provider delivery gate.
             let conn = register_conn(&state, None);
             let matches = vec![(conn, "s".to_string())];
             let out = filter_fanout_by_access(
@@ -2340,7 +2782,7 @@ mod tests {
                 visibility: "open".to_string(),
             };
 
-            let conn = register_conn(&state, None);
+            let conn = register_conn(&state, Some(vec![3u8; 32]));
             let matches = vec![(conn, "s".to_string())];
             let out = filter_fanout_by_access(
                 &state,

@@ -29,8 +29,10 @@ use buzz_core::invite::{
     hash_v2_code, validate_v2_code, DEFAULT_INVITE_TTL_SECS, MAX_INVITE_TTL_SECS, MAX_INVITE_USES,
     MIN_INVITE_TTL_SECS, V2_PREFIX,
 };
+use buzz_provider::{Operation, ResourceKind};
 
 use crate::invite_token;
+use crate::provider_gate::{gate_operation, named_resource, principal_context};
 use crate::state::AppState;
 
 use super::{api_error, bridge, internal_error};
@@ -246,18 +248,43 @@ async fn authenticate(
             )
         })?;
 
-    let url = bridge::nip98_expected_url(&state.config.relay_url, &tenant, path);
-    let (pubkey, event_id_bytes) = bridge::verify_bridge_auth_with_options(
+    let verified = bridge::authenticate_bridge_request(
+        state,
+        &tenant,
         headers,
         "POST",
-        &url,
+        path,
         Some(body),
         true, // invites always require NIP-98; no X-Pubkey dev fallback
         true, // POST bodies must be covered by a payload tag
-    )?;
-    bridge::check_nip98_replay(state, &tenant, event_id_bytes).await?;
+        &buzz_auth::Scope::all_known(),
+    )
+    .await?;
+    let provider_context = principal_context(
+        &verified.principal,
+        bridge::bridge_correlation_id(verified.event_id_bytes),
+        None,
+    );
+    let resource = named_resource(
+        &provider_context,
+        ResourceKind::Membership,
+        format!("membership:{path}"),
+        None,
+    )
+    .map_err(|error| bridge::provider_api_error(&error))?;
+    gate_operation(
+        state,
+        provider_context,
+        verified.principal,
+        Operation::MembershipChange,
+        resource,
+        Some(verified.event_id_bytes),
+        "membership_change_allowed",
+    )
+    .await
+    .map_err(|error| bridge::provider_api_error(&error))?;
 
-    Ok((tenant, pubkey))
+    Ok((tenant, verified.pubkey))
 }
 
 fn map_mint_error(error: buzz_db::DbError) -> (StatusCode, Json<Value>) {

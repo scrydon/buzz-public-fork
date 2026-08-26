@@ -16,9 +16,14 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use buzz_core::{CommunityId, TenantContext};
+use buzz_provider::{Operation, ResourceKind};
 
 use crate::handlers::community_provisioning::{
     normalize_candidate_host, validate_pubkey_hex, ProvisionCommunityRequest,
+};
+use crate::provider_gate::{
+    authenticate_principal, authority_request_context, gate_operation, named_resource,
+    resolve_principal_for_context,
 };
 use crate::state::AppState;
 
@@ -75,7 +80,7 @@ async fn authorize_operator_request(
         _ => path.to_string(),
     };
     let url = format!("{origin}{path_with_query}");
-    let (pubkey, event_id_bytes) = bridge::verify_bridge_auth_with_options(
+    let verified = bridge::verify_bridge_auth_details_with_options(
         headers,
         method,
         &url,
@@ -83,9 +88,9 @@ async fn authorize_operator_request(
         true, // operator endpoints always require NIP-98; no X-Pubkey dev fallback
         body.is_some(),
     )?;
-    check_operator_replay(state, event_id_bytes).await?;
+    check_operator_replay(state, verified.event_id_bytes).await?;
 
-    let pubkey_hex = pubkey.to_hex();
+    let pubkey_hex = verified.pubkey.to_hex();
     if !state
         .config
         .relay_operator_pubkeys
@@ -98,7 +103,59 @@ async fn authorize_operator_request(
         ));
     }
 
-    Ok(pubkey)
+    let parsed_origin =
+        url::Url::parse(origin).map_err(|_| internal_error("operator API origin is invalid"))?;
+    let origin_host = parsed_origin
+        .host_str()
+        .ok_or_else(|| internal_error("operator API origin has no host"))?;
+    let authority = match parsed_origin.port() {
+        Some(port) => format!("{origin_host}:{port}"),
+        None => origin_host.to_owned(),
+    };
+    let correlation_id = bridge::bridge_correlation_id(verified.event_id_bytes);
+    let provider_context = authority_request_context(Uuid::nil(), &authority, correlation_id)
+        .map_err(|error| bridge::provider_api_error(&error))?;
+    let principal = resolve_principal_for_context(
+        state,
+        provider_context.clone(),
+        verified.auth_event.as_ref(),
+        verified.pubkey,
+        &[
+            buzz_auth::Scope::AdminChannels,
+            buzz_auth::Scope::AdminUsers,
+        ],
+        verified.mechanism,
+    )
+    .await
+    .map_err(|error| bridge::provider_api_error(&error))?;
+    authenticate_principal(
+        state,
+        provider_context.clone(),
+        principal.clone(),
+        Some(verified.event_id_bytes),
+    )
+    .await
+    .map_err(|error| bridge::provider_api_error(&error))?;
+    let resource = named_resource(
+        &provider_context,
+        ResourceKind::Administration,
+        format!("operator:{path}"),
+        None,
+    )
+    .map_err(|error| bridge::provider_api_error(&error))?;
+    gate_operation(
+        state,
+        provider_context,
+        principal,
+        Operation::Administration,
+        resource,
+        Some(verified.event_id_bytes),
+        "operator_request_allowed",
+    )
+    .await
+    .map_err(|error| bridge::provider_api_error(&error))?;
+
+    Ok(verified.pubkey)
 }
 
 async fn check_operator_replay(

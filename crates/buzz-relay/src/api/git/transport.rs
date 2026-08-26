@@ -38,6 +38,12 @@ use super::hydrate::{
 use super::manifest_event::{build_ref_state_event, RefStateInputs};
 use crate::state::AppState;
 use buzz_core::TenantContext;
+use buzz_provider::{AuthMechanism, Operation, ResolvedPrincipal, ResourceKind};
+
+use crate::provider_gate::{
+    authenticate_principal, correlation_from_event, gate_operation, named_resource,
+    principal_context, resolve_http_principal,
+};
 
 /// Timeout for `info/refs` — ref advertisement is fast (essentially `git show-ref`).
 const INFO_REFS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
@@ -74,6 +80,10 @@ pub struct GitAuth {
     pub pubkey: nostr::PublicKey,
     /// Server-resolved tenant bound from the request Host before auth checks.
     pub tenant: TenantContext,
+    /// Centrally resolved tenant-bound principal.
+    pub principal: ResolvedPrincipal,
+    /// Signed NIP-98 event identifier used for correlation and evidence.
+    pub event_id_bytes: [u8; 32],
 }
 
 impl axum::extract::FromRequestParts<Arc<AppState>> for GitAuth {
@@ -226,8 +236,71 @@ impl axum::extract::FromRequestParts<Arc<AppState>> for GitAuth {
 
         deny_banned_git_principal(&state.db, tenant.community(), &pubkey, auth_tag).await?;
 
-        Ok(GitAuth { pubkey, tenant })
+        let correlation_id = correlation_from_event(&event);
+        let principal = resolve_http_principal(
+            state,
+            &tenant,
+            correlation_id,
+            Some(&event),
+            pubkey,
+            &[buzz_auth::Scope::ReposRead, buzz_auth::Scope::ReposWrite],
+            AuthMechanism::Nip98,
+        )
+        .await
+        .map_err(|error| crate::api::bridge::provider_api_error(&error).into_response())?;
+        authenticate_principal(
+            state,
+            principal_context(&principal, correlation_id, None),
+            principal.clone(),
+            Some(event.id.to_bytes()),
+        )
+        .await
+        .map_err(|error| crate::api::bridge::provider_api_error(&error).into_response())?;
+
+        Ok(GitAuth {
+            pubkey,
+            tenant,
+            principal,
+            event_id_bytes: event.id.to_bytes(),
+        })
     }
+}
+
+async fn gate_git_operation(
+    state: &AppState,
+    auth: &GitAuth,
+    owner: &str,
+    repo: &str,
+    operation: Operation,
+) -> Result<(), Response> {
+    let provider_context = principal_context(
+        &auth.principal,
+        crate::api::bridge::bridge_correlation_id(auth.event_id_bytes),
+        None,
+    );
+    let resource = named_resource(
+        &provider_context,
+        ResourceKind::GitRepository,
+        format!("git:{owner}/{repo}"),
+        None,
+    )
+    .map_err(|error| crate::api::bridge::provider_api_error(&error).into_response())?;
+    gate_operation(
+        state,
+        provider_context,
+        auth.principal.clone(),
+        operation,
+        resource,
+        Some(auth.event_id_bytes),
+        match operation {
+            Operation::GitRead => "git_read_allowed",
+            Operation::GitWrite => "git_write_allowed",
+            _ => "git_operation_allowed",
+        },
+    )
+    .await
+    .map_err(|error| crate::api::bridge::provider_api_error(&error).into_response())?;
+    Ok(())
 }
 
 /// Deny banned principals on every Git HTTP request.
@@ -757,6 +830,18 @@ pub async fn info_refs(
         _ => return Err((StatusCode::BAD_REQUEST, "invalid service").into_response()),
     };
     let repo_name = validate_repo_id(&params.owner, &params.repo)?;
+    gate_git_operation(
+        &state,
+        &auth,
+        &params.owner,
+        repo_name,
+        if service == "git-receive-pack" {
+            Operation::GitWrite
+        } else {
+            Operation::GitRead
+        },
+    )
+    .await?;
 
     // SEC-005: channel-membership gate before any manifest load, hydration,
     // or subprocess work. Both services — the receive-pack advertisement
@@ -1012,6 +1097,7 @@ pub async fn upload_pack(
     body: Body,
 ) -> Result<Response, Response> {
     let repo_name = validate_repo_id(&params.owner, &params.repo)?;
+    gate_git_operation(&state, &auth, &params.owner, repo_name, Operation::GitRead).await?;
 
     // SEC-005: the reused NIP-98 token means the GET advertisement's
     // authorization cannot stand in for POST-time membership — gate this
@@ -1098,6 +1184,7 @@ pub async fn receive_pack(
     body: Body,
 ) -> Result<Response, Response> {
     let repo_name = validate_repo_id(&params.owner, &params.repo)?;
+    gate_git_operation(&state, &auth, &params.owner, repo_name, Operation::GitWrite).await?;
     let body = decode_git_request_body(&headers, body, state.config.git_max_pack_bytes);
     let pusher_hex = hex::encode(auth.pubkey.to_bytes());
     let _permit = acquire_git_permit(&state, "receive_pack")?;

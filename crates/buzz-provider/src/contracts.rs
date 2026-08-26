@@ -88,6 +88,12 @@ pub enum AuthMechanism {
     Nip42,
     /// NIP-98 HTTP request authentication.
     Nip98,
+    /// Blossom kind-24242 media authorization event.
+    Blossom,
+    /// Server-verified workflow webhook secret.
+    WebhookSecret,
+    /// Explicit development-only X-Pubkey compatibility authentication.
+    Development,
 }
 
 /// Principal category asserted by the configured identity authority.
@@ -179,6 +185,12 @@ pub enum Operation {
     Delivery,
     /// Dispatch an accepted mention to a managed agent.
     AgentDispatch,
+    /// Read or advertise a Git repository.
+    GitRead,
+    /// Push or otherwise mutate a Git repository.
+    GitWrite,
+    /// Join and participate in a live audio room.
+    AudioJoin,
 }
 
 /// Server-derived resource category evaluated by policy.
@@ -203,6 +215,12 @@ pub enum ResourceKind {
     Administration,
     /// A managed agent target.
     Agent,
+    /// A workflow definition, run, or approval read model.
+    Workflow,
+    /// A Git repository or transport operation.
+    GitRepository,
+    /// A live audio room bound to a channel.
+    AudioRoom,
 }
 
 /// Structured resource facts derived by the relay, database, and validated event.
@@ -318,13 +336,29 @@ pub enum ContentAdmissionDecision {
         /// Bounded client-safe message or remediation guidance.
         public_message: PublicMessage,
     },
+    /// Require the caller to remediate the content before resubmitting it.
+    ///
+    /// The relay never rewrites signed content: the original event is rejected
+    /// before persistence and the caller receives bounded, client-safe guidance.
+    Remediate {
+        /// Provider contract version.
+        version: u16,
+        /// Content-policy decision identifier.
+        decision_id: DecisionId,
+        /// Stable machine-readable remediation code.
+        code: OutcomeCode,
+        /// Bounded client-safe remediation guidance.
+        public_message: PublicMessage,
+    },
 }
 
 impl ContentAdmissionDecision {
     /// Returns the provider contract version carried by the decision.
     pub fn version(&self) -> u16 {
         match self {
-            Self::Admit { version, .. } | Self::Reject { version, .. } => *version,
+            Self::Admit { version, .. }
+            | Self::Reject { version, .. }
+            | Self::Remediate { version, .. } => *version,
         }
     }
 
@@ -381,6 +415,8 @@ impl RevocationDecision {
 }
 
 /// Cluster-wide selector identifying connections affected by a revocation.
+/// Every populated field is conjunctive; providers leave unrelated dimensions
+/// unset instead of using one command as an implicit union of selectors.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RevocationSelector {

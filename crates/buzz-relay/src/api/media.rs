@@ -20,7 +20,12 @@ use base64::Engine;
 use buzz_audit::{AuditAction, NewAuditEntry};
 use buzz_core::tenant::TenantContext;
 use buzz_media::{BlobDescriptor, MediaError, UploadAttribution, UploadNetworkInfo};
+use buzz_provider::{AuthMechanism, Operation, ResourceKind};
 
+use crate::provider_gate::{
+    authenticate_principal, correlation_from_event, gate_operation, named_resource,
+    principal_context, resolve_http_principal, GateError,
+};
 use crate::state::AppState;
 
 /// Axum extractor that validates Blossom auth, the BUD-11 hash binding, and
@@ -136,6 +141,19 @@ fn acquire_upload_permit(
     })
 }
 
+fn provider_media_error(error: GateError) -> MediaError {
+    match error {
+        GateError::Provider(_) => MediaError::ServiceUnavailable,
+        GateError::Revoked { .. } => MediaError::TokenRevoked,
+        GateError::Denied { .. } => MediaError::InsufficientScope,
+        // Media authorization does not execute content admission. Treat this
+        // impossible provider outcome as a fail-closed dependency fault rather
+        // than misreporting it as authentication or mutating media bytes.
+        GateError::RemediationRequired { .. } => MediaError::ServiceUnavailable,
+        GateError::InvalidAssertion | GateError::InvalidContext => MediaError::Unauthorized,
+    }
+}
+
 impl FromRequestParts<Arc<AppState>> for AuthenticatedUpload {
     type Rejection = MediaError;
 
@@ -199,6 +217,46 @@ impl FromRequestParts<Arc<AppState>> for AuthenticatedUpload {
         if !has_matching_x {
             return Err(MediaError::HashMismatch);
         }
+
+        let correlation_id = correlation_from_event(&auth_event);
+        let principal = resolve_http_principal(
+            state,
+            &tenant,
+            correlation_id,
+            Some(&auth_event),
+            auth_event.pubkey,
+            &[buzz_auth::Scope::FilesWrite],
+            AuthMechanism::Blossom,
+        )
+        .await
+        .map_err(provider_media_error)?;
+        let provider_context = principal_context(&principal, correlation_id, None);
+        authenticate_principal(
+            state,
+            provider_context.clone(),
+            principal.clone(),
+            Some(auth_event.id.to_bytes()),
+        )
+        .await
+        .map_err(provider_media_error)?;
+        let resource = named_resource(
+            &provider_context,
+            ResourceKind::Media,
+            format!("media:{claimed_hash}"),
+            None,
+        )
+        .map_err(provider_media_error)?;
+        gate_operation(
+            state,
+            provider_context,
+            principal,
+            Operation::MediaWrite,
+            resource,
+            Some(auth_event.id.to_bytes()),
+            "media_write_allowed",
+        )
+        .await
+        .map_err(provider_media_error)?;
 
         // 5. Relay membership gate (NIP-43). Blossom auth proves the signer
         // authorized this exact upload hash for this server; NIP-43 answers
@@ -532,6 +590,46 @@ async fn authenticate_media_read(
     let auth_event = extract_blossom_auth(headers)?;
     let sha256 = sha256_ext.split('.').next().unwrap_or(sha256_ext);
     buzz_media::auth::verify_blossom_get_auth(&auth_event, sha256, Some(tenant.host()), 3600)?;
+
+    let correlation_id = correlation_from_event(&auth_event);
+    let principal = resolve_http_principal(
+        state,
+        &tenant,
+        correlation_id,
+        Some(&auth_event),
+        auth_event.pubkey,
+        &[buzz_auth::Scope::FilesRead],
+        AuthMechanism::Blossom,
+    )
+    .await
+    .map_err(provider_media_error)?;
+    let provider_context = principal_context(&principal, correlation_id, None);
+    authenticate_principal(
+        state,
+        provider_context.clone(),
+        principal.clone(),
+        Some(auth_event.id.to_bytes()),
+    )
+    .await
+    .map_err(provider_media_error)?;
+    let resource = named_resource(
+        &provider_context,
+        ResourceKind::Media,
+        format!("media:{sha256}"),
+        None,
+    )
+    .map_err(provider_media_error)?;
+    gate_operation(
+        state,
+        provider_context,
+        principal,
+        Operation::MediaRead,
+        resource,
+        Some(auth_event.id.to_bytes()),
+        "media_read_allowed",
+    )
+    .await
+    .map_err(provider_media_error)?;
 
     let auth_tag = headers.get("x-auth-tag").and_then(|v| v.to_str().ok());
     crate::api::relay_members::enforce_relay_membership(

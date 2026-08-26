@@ -17,9 +17,11 @@ use hex;
 use nostr::Filter;
 
 use buzz_auth::Scope;
+use buzz_provider::Operation;
 
 use crate::connection::{AuthState, ConnectionState};
 use crate::protocol::RelayMessage;
+use crate::provider_gate::{gate_subscription_scope, principal_context, GateError};
 use crate::state::AppState;
 
 const MAX_SUBSCRIPTIONS: usize = 1024;
@@ -93,7 +95,6 @@ pub async fn handle_req(
         }
     };
 
-    let channel_id = extract_channel_id_from_filters(&filters);
     let requested_channel_ids = match extract_channel_ids_from_filters_limited(&filters) {
         Ok(ids) => ids,
         Err(()) => {
@@ -104,6 +105,65 @@ pub async fn handle_req(
             return;
         }
     };
+    let channel_id = extract_channel_id_from_filters(&filters);
+    let principal = match conn.resolved_principal.read().await.clone() {
+        Some(principal) => principal,
+        None => {
+            conn.send(RelayMessage::closed(
+                &sub_id,
+                "auth-required: identity context unavailable",
+            ));
+            conn.cancel.cancel();
+            return;
+        }
+    };
+    let provider_context = principal_context(&principal, uuid::Uuid::new_v4(), Some(conn_id));
+    if let Err(error) = gate_subscription_scope(
+        &state,
+        provider_context.clone(),
+        principal.clone(),
+        Operation::SubscriptionOpen,
+        &sub_id,
+        requested_channel_ids.as_deref(),
+        None,
+        "subscription_opened",
+    )
+    .await
+    {
+        conn.send(RelayMessage::closed(&sub_id, &error.client_message()));
+        if matches!(error, GateError::Revoked { .. }) {
+            conn.cancel.cancel();
+        }
+        return;
+    }
+    let has_search = filters.iter().any(|filter| filter.search.is_some());
+    let read_operation = if has_search {
+        Operation::Search
+    } else {
+        Operation::HistoryRead
+    };
+    if let Err(error) = gate_subscription_scope(
+        &state,
+        provider_context,
+        principal,
+        read_operation,
+        &sub_id,
+        requested_channel_ids.as_deref(),
+        None,
+        if has_search {
+            "search_allowed"
+        } else {
+            "history_read_allowed"
+        },
+    )
+    .await
+    {
+        conn.send(RelayMessage::closed(&sub_id, &error.client_message()));
+        if matches!(error, GateError::Revoked { .. }) {
+            conn.cancel.cancel();
+        }
+        return;
+    }
 
     let mut accessible_channels = if filters_are_nip43_membership_only(&filters) {
         metrics::counter!("buzz_req_global_access_resolution_skips_total", "kind" => "13534")
@@ -245,7 +305,6 @@ pub async fn handle_req(
     // They are not registered for fan-out. The sensitive-kind gates above
     // already ran, so an authed member cannot use search to bypass author/#p
     // rules for kind:30174 or other globally-stored gated kinds.
-    let has_search = filters.iter().any(|f| f.search.is_some());
     if has_search {
         if filters.iter().any(|f| f.search.is_none()) {
             conn.send(RelayMessage::closed(
@@ -449,6 +508,16 @@ pub async fn handle_req(
             // shared-gate (kind:30175 without ["shared","true"]). Single call
             // covers all three gated event classes.
             if !event_visible_to_reader(&stored.event, &pubkey_bytes) {
+                continue;
+            }
+            if !super::event::provider_delivery_allowed(
+                &state,
+                conn.tenant.community(),
+                stored,
+                conn_id,
+            )
+            .await
+            {
                 continue;
             }
 
@@ -782,6 +851,16 @@ async fn handle_search_req(
                     // Result-level gate: covers author-only, persona shared-gate,
                     // and result-gated kinds in one call.
                     if !event_visible_to_reader(&stored.event, reader_pubkey_bytes) {
+                        continue;
+                    }
+                    if !super::event::provider_delivery_allowed(
+                        state,
+                        tenant.community(),
+                        stored,
+                        conn.conn_id,
+                    )
+                    .await
+                    {
                         continue;
                     }
                     // Dedup AFTER acceptance — an event that fails filter A's constraints

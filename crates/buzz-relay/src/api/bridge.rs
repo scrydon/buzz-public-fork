@@ -15,8 +15,13 @@ use serde_json::Value;
 
 use buzz_auth::{LimitType, Nip98ReplayGuard, DEFAULT_REPLAY_TTL_SECS};
 use buzz_core::TenantContext;
+use buzz_provider::{AuthMechanism, Operation, ResolvedPrincipal, ResourceKind};
 
 use crate::handlers::ingest::{IngestAuth, IngestError};
+use crate::provider_gate::{
+    authenticate_principal, gate_operation, gate_subscription_scope, named_resource,
+    principal_context, resolve_http_principal, GateError,
+};
 use crate::state::AppState;
 
 use super::{api_error, internal_error, not_found};
@@ -59,6 +64,7 @@ pub(crate) async fn enforce_http_admission(
 ///
 /// Returns the authenticated public key and an event ID for replay detection.
 /// For X-Pubkey dev mode, the event ID is a zero hash (no replay concern).
+#[cfg(test)]
 pub(crate) fn verify_bridge_auth(
     headers: &HeaderMap,
     method: &str,
@@ -69,6 +75,163 @@ pub(crate) fn verify_bridge_auth(
     verify_bridge_auth_with_options(headers, method, url, body, require_auth_token, false)
 }
 
+/// Verified HTTP identity evidence retained for provider principal resolution.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedBridgeAuth {
+    pub(crate) pubkey: nostr::PublicKey,
+    pub(crate) event_id_bytes: [u8; 32],
+    pub(crate) auth_event: Option<nostr::Event>,
+    pub(crate) mechanism: AuthMechanism,
+}
+
+pub(crate) fn provider_api_error(error: &GateError) -> (StatusCode, Json<Value>) {
+    if let GateError::RemediationRequired {
+        decision_id,
+        code,
+        public_message,
+    } = error
+    {
+        return remediation_api_error(decision_id, code, public_message);
+    }
+    let status = match error {
+        GateError::InvalidAssertion | GateError::Denied { .. } | GateError::Revoked { .. } => {
+            StatusCode::FORBIDDEN
+        }
+        GateError::InvalidContext => StatusCode::UNAUTHORIZED,
+        GateError::Provider(_) => StatusCode::SERVICE_UNAVAILABLE,
+        GateError::RemediationRequired { .. } => unreachable!("handled above"),
+    };
+    api_error(status, &error.client_message())
+}
+
+fn remediation_api_error(
+    decision_id: &buzz_provider::DecisionId,
+    code: &buzz_provider::OutcomeCode,
+    public_message: &buzz_provider::PublicMessage,
+) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(serde_json::json!({
+            "error": public_message.as_str(),
+            "code": code.as_str(),
+            "decisionId": decision_id.as_str(),
+            "remediationRequired": true,
+        })),
+    )
+}
+
+async fn enforce_http_result_delivery(
+    state: &AppState,
+    tenant: &TenantContext,
+    principal: &ResolvedPrincipal,
+    result: Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Value::Array(values) = result.0 else {
+        return Err(internal_error("bridge query returned a non-array result"));
+    };
+    let mut allowed = Vec::with_capacity(values.len());
+    for value in values {
+        let event: nostr::Event = serde_json::from_value(value.clone())
+            .map_err(|_| internal_error("bridge query returned an invalid event"))?;
+        let channel_id = crate::handlers::ingest::extract_channel_id(&event);
+        let stored_event = buzz_core::StoredEvent::new(event, channel_id);
+        match crate::handlers::event::gate_provider_delivery_for_principal(
+            state,
+            tenant.community(),
+            &stored_event,
+            principal,
+            None,
+        )
+        .await
+        {
+            Ok(()) => allowed.push(value),
+            Err(GateError::Denied { .. }) => {}
+            Err(error) => return Err(provider_api_error(&error)),
+        }
+    }
+    Ok(Json(Value::Array(allowed)))
+}
+
+pub(crate) fn bridge_correlation_id(event_id_bytes: [u8; 32]) -> uuid::Uuid {
+    if event_id_bytes == [0_u8; 32] {
+        return uuid::Uuid::new_v4();
+    }
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&event_id_bytes[..16]);
+    uuid::Uuid::from_bytes(bytes)
+}
+
+pub(crate) async fn establish_bridge_principal(
+    state: &AppState,
+    tenant: &TenantContext,
+    verified: &VerifiedBridgeAuth,
+    scopes: &[buzz_auth::Scope],
+) -> Result<ResolvedPrincipal, (StatusCode, Json<Value>)> {
+    let correlation_id = bridge_correlation_id(verified.event_id_bytes);
+    let principal = resolve_http_principal(
+        state,
+        tenant,
+        correlation_id,
+        verified.auth_event.as_ref(),
+        verified.pubkey,
+        scopes,
+        verified.mechanism,
+    )
+    .await
+    .map_err(|error| provider_api_error(&error))?;
+    let context = principal_context(&principal, correlation_id, None);
+    authenticate_principal(
+        state,
+        context,
+        principal.clone(),
+        (verified.event_id_bytes != [0_u8; 32]).then_some(verified.event_id_bytes),
+    )
+    .await
+    .map_err(|error| provider_api_error(&error))?;
+    Ok(principal)
+}
+
+/// Fully verified and centrally resolved HTTP caller context.
+pub(crate) struct VerifiedBridgePrincipal {
+    pub(crate) pubkey: nostr::PublicKey,
+    pub(crate) event_id_bytes: [u8; 32],
+    pub(crate) principal: ResolvedPrincipal,
+}
+
+/// Applies the common NIP-98/dev verification, admission, replay, principal
+/// resolution, revocation, and authentication policy sequence for HTTP APIs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn authenticate_bridge_request(
+    state: &AppState,
+    tenant: &TenantContext,
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    require_auth_token: bool,
+    require_payload: bool,
+    scopes: &[buzz_auth::Scope],
+) -> Result<VerifiedBridgePrincipal, (StatusCode, Json<Value>)> {
+    let expected_url = nip98_expected_url(&state.config.relay_url, tenant, path);
+    let verified = verify_bridge_auth_details_with_options(
+        headers,
+        method,
+        &expected_url,
+        body,
+        require_auth_token,
+        require_payload,
+    )?;
+    enforce_http_admission(state, tenant, &verified.pubkey).await?;
+    check_nip98_replay(state, tenant, verified.event_id_bytes).await?;
+    let principal = establish_bridge_principal(state, tenant, &verified, scopes).await?;
+    Ok(VerifiedBridgePrincipal {
+        pubkey: verified.pubkey,
+        event_id_bytes: verified.event_id_bytes,
+        principal,
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn verify_bridge_auth_with_options(
     headers: &HeaderMap,
     method: &str,
@@ -77,6 +240,25 @@ pub(crate) fn verify_bridge_auth_with_options(
     require_auth_token: bool,
     require_payload: bool,
 ) -> Result<(nostr::PublicKey, [u8; 32]), (StatusCode, Json<Value>)> {
+    verify_bridge_auth_details_with_options(
+        headers,
+        method,
+        url,
+        body,
+        require_auth_token,
+        require_payload,
+    )
+    .map(|verified| (verified.pubkey, verified.event_id_bytes))
+}
+
+pub(crate) fn verify_bridge_auth_details_with_options(
+    headers: &HeaderMap,
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    require_auth_token: bool,
+    require_payload: bool,
+) -> Result<VerifiedBridgeAuth, (StatusCode, Json<Value>)> {
     // Try NIP-98 first (Authorization: Nostr <base64>)
     if let Some(auth_str) = headers
         .get("authorization")
@@ -111,7 +293,12 @@ pub(crate) fn verify_bridge_auth_with_options(
         let pubkey = buzz_auth::verify_nip98_event(&event_json, url, method, body)
             .map_err(|e| api_error(StatusCode::UNAUTHORIZED, &format!("NIP-98: {e}")))?;
 
-        return Ok((pubkey, event_id_bytes));
+        return Ok(VerifiedBridgeAuth {
+            pubkey,
+            event_id_bytes,
+            auth_event: Some(event),
+            mechanism: AuthMechanism::Nip98,
+        });
     }
 
     // Dev-mode fallback: X-Pubkey header (only when require_auth_token is false)
@@ -120,7 +307,12 @@ pub(crate) fn verify_bridge_auth_with_options(
             let pubkey = nostr::PublicKey::from_hex(hex_val)
                 .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "invalid X-Pubkey hex"))?;
             // Zero event ID — no replay detection needed for dev mode
-            return Ok((pubkey, [0u8; 32]));
+            return Ok(VerifiedBridgeAuth {
+                pubkey,
+                event_id_bytes: [0u8; 32],
+                auth_event: None,
+                mechanism: AuthMechanism::Development,
+            });
         }
     }
 
@@ -715,21 +907,22 @@ pub async fn submit_event(
         })?;
 
     let url = nip98_expected_url(&state.config.relay_url, &tenant, "/events");
-    let (pubkey, event_id_bytes) = verify_bridge_auth(
+    let verified = verify_bridge_auth_details_with_options(
         &headers,
         "POST",
         &url,
         Some(&body),
         state.config.require_auth_token,
+        false,
     )?;
+    let pubkey = verified.pubkey;
     let pubkey_hex = pubkey.to_hex();
 
     // Everything after auth — admission, replay, membership, parse, ingest —
     // runs inside the helper.  The thin wrapper here owns the single terminal
     // attribution line so it fires for every outcome, including admission/
     // replay/membership failures that previously returned before any log fired.
-    let outcome =
-        submit_event_authed(&state, &tenant, &headers, &body, pubkey, event_id_bytes).await;
+    let outcome = submit_event_authed(&state, &tenant, &headers, &body, verified).await;
 
     match &outcome {
         SubmitOutcome::Ok { accepted, kind, .. } => {
@@ -836,9 +1029,9 @@ async fn submit_event_authed(
     tenant: &TenantContext,
     headers: &HeaderMap,
     body: &[u8],
-    pubkey: nostr::PublicKey,
-    event_id_bytes: [u8; 32],
+    verified: VerifiedBridgeAuth,
 ) -> SubmitOutcome {
+    let pubkey = verified.pubkey;
     // Admission and replay checks fire before body parse — a 429 or replay
     // reject on a malformed body must still be attributed.
     if let Err(e) = enforce_http_admission(state, tenant, &pubkey).await {
@@ -847,12 +1040,31 @@ async fn submit_event_authed(
             response: e,
         };
     }
-    if let Err(e) = check_nip98_replay(state, tenant, event_id_bytes).await {
+    if let Err(e) = check_nip98_replay(state, tenant, verified.event_id_bytes).await {
         return SubmitOutcome::Err {
             status: e.0,
             response: e,
         };
     }
+    let upstream_scopes = buzz_auth::Scope::all_known();
+    let principal =
+        match establish_bridge_principal(state, tenant, &verified, &upstream_scopes).await {
+            Ok(principal) => principal,
+            Err(error) => {
+                return SubmitOutcome::Err {
+                    status: error.0,
+                    response: error,
+                };
+            }
+        };
+    let scopes = principal
+        .scopes
+        .iter()
+        .map(|scope| match scope.as_str().parse() {
+            Ok(scope) => scope,
+            Err(never) => match never {},
+        })
+        .collect();
     let pubkey_bytes = pubkey.to_bytes().to_vec();
 
     let event: nostr::Event = match serde_json::from_slice(body) {
@@ -907,11 +1119,23 @@ async fn submit_event_authed(
         super::relay_members::materialize_nip_oa_owner(state, tenant, &pubkey, &owner).await;
     }
 
+    let auth_method = match verified.mechanism {
+        AuthMechanism::Nip98 => crate::handlers::ingest::HttpAuthMethod::Nip98,
+        AuthMechanism::Development => crate::handlers::ingest::HttpAuthMethod::DevPubkey,
+        AuthMechanism::Nip42 | AuthMechanism::Blossom | AuthMechanism::WebhookSecret => {
+            let error = internal_error("invalid authentication mechanism for event bridge");
+            return SubmitOutcome::Err {
+                status: error.0,
+                response: error,
+            };
+        }
+    };
     let kind_u32 = buzz_core::kind::event_kind_u32(&event);
     let auth = IngestAuth::Http {
         pubkey,
-        scopes: buzz_auth::Scope::all_known(), // Pure Nostr: full scopes, channel access via membership
-        auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+        scopes,
+        auth_method,
+        principal,
     };
 
     match crate::handlers::ingest::ingest_event(state, tenant, event, auth).await {
@@ -938,6 +1162,18 @@ async fn submit_event_authed(
                 kind: kind_u32,
                 reason,
                 response: api_error(StatusCode::BAD_REQUEST, &msg),
+            }
+        }
+        Err(IngestError::RemediationRequired {
+            decision_id,
+            code,
+            public_message,
+        }) => {
+            crate::handlers::ingest::reject_with_transport("http", "restricted");
+            let e = remediation_api_error(&decision_id, &code, &public_message);
+            SubmitOutcome::Err {
+                status: e.0,
+                response: e,
             }
         }
         Err(IngestError::AuthFailed(msg)) => {
@@ -986,21 +1222,22 @@ pub async fn query_events(
         })?;
 
     let url = nip98_expected_url(&state.config.relay_url, &tenant, "/query");
-    let (pubkey, event_id_bytes) = verify_bridge_auth(
+    let verified = verify_bridge_auth_details_with_options(
         &headers,
         "POST",
         &url,
         Some(&body),
         state.config.require_auth_token,
+        false,
     )?;
+    let pubkey = verified.pubkey;
     let pubkey_hex = pubkey.to_hex();
 
     // Admission, replay, membership, and filter execution all run inside the
     // helper.  The single terminal attribution line fires here from the Result
     // so every outcome — including admission/replay/membership failures that
     // previously returned before any log — is attributed.
-    let result =
-        query_events_authed(&state, &tenant, &headers, &body, pubkey, event_id_bytes).await;
+    let result = query_events_authed(&state, &tenant, &headers, &body, verified).await;
     match &result {
         Ok(Json(Value::Array(events))) => {
             tracing::info!(
@@ -1034,11 +1271,14 @@ async fn query_events_authed(
     tenant: &TenantContext,
     headers: &HeaderMap,
     body: &[u8],
-    pubkey: nostr::PublicKey,
-    event_id_bytes: [u8; 32],
+    verified: VerifiedBridgeAuth,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let pubkey = verified.pubkey;
     enforce_http_admission(state, tenant, &pubkey).await?;
-    check_nip98_replay(state, tenant, event_id_bytes).await?;
+    check_nip98_replay(state, tenant, verified.event_id_bytes).await?;
+    let principal =
+        establish_bridge_principal(state, tenant, &verified, &buzz_auth::Scope::all_known())
+            .await?;
     let pubkey_bytes = pubkey.to_bytes().to_vec();
 
     let auth_tag = headers.get("x-auth-tag").and_then(|v| v.to_str().ok());
@@ -1059,8 +1299,32 @@ async fn query_events_authed(
         .map(|v| serde_json::from_value(v.clone()))
         .collect::<Result<_, _>>()
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
-    crate::handlers::req::extract_channel_ids_from_filters_limited(&filters)
-        .map_err(|()| api_error(StatusCode::BAD_REQUEST, "too many explicit channels"))?;
+    let requested_channels =
+        crate::handlers::req::extract_channel_ids_from_filters_limited(&filters)
+            .map_err(|()| api_error(StatusCode::BAD_REQUEST, "too many explicit channels"))?;
+    let correlation_id = bridge_correlation_id(verified.event_id_bytes);
+    let provider_context = principal_context(&principal, correlation_id, None);
+    let has_search = filters.iter().any(|filter| filter.search.is_some());
+    gate_subscription_scope(
+        state,
+        provider_context,
+        principal.clone(),
+        if has_search {
+            Operation::Search
+        } else {
+            Operation::HistoryRead
+        },
+        "http-query",
+        requested_channels.as_deref(),
+        None,
+        if has_search {
+            "search_allowed"
+        } else {
+            "history_read_allowed"
+        },
+    )
+    .await
+    .map_err(|error| provider_api_error(&error))?;
 
     // P-gated kinds (gift wraps, member notifications, observer frames) require
     // the caller's own pubkey in the #p tag — same enforcement as WS REQ handler.
@@ -1105,7 +1369,7 @@ async fn query_events_authed(
                 "mixed search and non-search filters not supported",
             ));
         }
-        return handle_bridge_search(
+        let result = handle_bridge_search(
             state,
             &raw_filters,
             &filters,
@@ -1114,11 +1378,18 @@ async fn query_events_authed(
             &authed_pubkey_hex,
             &pubkey_bytes,
         )
-        .await;
+        .await?;
+        return enforce_http_result_delivery(state, tenant, &principal, result).await;
     }
 
     if let Some(presence_events) = synthesize_presence(state, tenant, &filters).await {
-        return Ok(Json(Value::Array(presence_events)));
+        return enforce_http_result_delivery(
+            state,
+            tenant,
+            &principal,
+            Json(Value::Array(presence_events)),
+        )
+        .await;
     }
 
     let mut events: Vec<Value> = Vec::new();
@@ -1447,7 +1718,7 @@ async fn query_events_authed(
         }
     }
 
-    Ok(Json(Value::Array(events)))
+    enforce_http_result_delivery(state, tenant, &principal, Json(Value::Array(events))).await
 }
 
 async fn repair_requested_channel_access(
@@ -1510,21 +1781,22 @@ pub async fn count_events(
         })?;
 
     let url = nip98_expected_url(&state.config.relay_url, &tenant, "/count");
-    let (pubkey, event_id_bytes) = verify_bridge_auth(
+    let verified = verify_bridge_auth_details_with_options(
         &headers,
         "POST",
         &url,
         Some(&body),
         state.config.require_auth_token,
+        false,
     )?;
+    let pubkey = verified.pubkey;
     let pubkey_hex = pubkey.to_hex();
 
     // Admission, replay, membership, and count execution all run inside the
     // helper.  The single terminal attribution line fires here from the Result
     // so every outcome — including admission/replay/membership failures that
     // previously returned before any log — is attributed.
-    let result =
-        count_events_authed(&state, &tenant, &headers, &body, pubkey, event_id_bytes).await;
+    let result = count_events_authed(&state, &tenant, &headers, &body, verified).await;
     match &result {
         Ok(Json(value)) => {
             let count = value.get("count").and_then(Value::as_u64);
@@ -1556,11 +1828,14 @@ async fn count_events_authed(
     tenant: &TenantContext,
     headers: &HeaderMap,
     body: &[u8],
-    pubkey: nostr::PublicKey,
-    event_id_bytes: [u8; 32],
+    verified: VerifiedBridgeAuth,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let pubkey = verified.pubkey;
     enforce_http_admission(state, tenant, &pubkey).await?;
-    check_nip98_replay(state, tenant, event_id_bytes).await?;
+    check_nip98_replay(state, tenant, verified.event_id_bytes).await?;
+    let principal =
+        establish_bridge_principal(state, tenant, &verified, &buzz_auth::Scope::all_known())
+            .await?;
     let pubkey_bytes = pubkey.to_bytes().to_vec();
 
     let auth_tag = headers.get("x-auth-tag").and_then(|v| v.to_str().ok());
@@ -1574,8 +1849,26 @@ async fn count_events_authed(
 
     let filters: Vec<nostr::Filter> = serde_json::from_slice(body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
-    crate::handlers::req::extract_channel_ids_from_filters_limited(&filters)
-        .map_err(|()| api_error(StatusCode::BAD_REQUEST, "too many explicit channels"))?;
+    let requested_channels =
+        crate::handlers::req::extract_channel_ids_from_filters_limited(&filters)
+            .map_err(|()| api_error(StatusCode::BAD_REQUEST, "too many explicit channels"))?;
+    let provider_context = principal_context(
+        &principal,
+        bridge_correlation_id(verified.event_id_bytes),
+        None,
+    );
+    gate_subscription_scope(
+        state,
+        provider_context,
+        principal,
+        Operation::HistoryCount,
+        "http-count",
+        requested_channels.as_deref(),
+        None,
+        "history_count_allowed",
+    )
+    .await
+    .map_err(|error| provider_api_error(&error))?;
 
     // P-gated kinds enforcement — same as WS REQ and /query.
     let authed_pubkey_hex = pubkey.to_hex();
@@ -2100,6 +2393,41 @@ pub async fn workflow_webhook(
         .await
         .map_err(|_| not_found("workflow not found"))?;
 
+    let correlation_id = uuid::Uuid::new_v4();
+    let principal = resolve_http_principal(
+        &state,
+        &tenant,
+        correlation_id,
+        None,
+        state.relay_keypair.public_key(),
+        &[buzz_auth::Scope::JobsWrite],
+        AuthMechanism::WebhookSecret,
+    )
+    .await
+    .map_err(|error| provider_api_error(&error))?;
+    let provider_context = principal_context(&principal, correlation_id, None);
+    authenticate_principal(&state, provider_context.clone(), principal.clone(), None)
+        .await
+        .map_err(|error| provider_api_error(&error))?;
+    let resource = named_resource(
+        &provider_context,
+        ResourceKind::Workflow,
+        format!("workflow:{id}"),
+        Some(wf_channel_id),
+    )
+    .map_err(|error| provider_api_error(&error))?;
+    gate_operation(
+        &state,
+        provider_context,
+        principal,
+        Operation::AgentDispatch,
+        resource,
+        None,
+        "workflow_webhook_allowed",
+    )
+    .await
+    .map_err(|error| provider_api_error(&error))?;
+
     let run_id = state
         .db
         .create_workflow_run(community_id, id, None, trigger_ctx_json.as_ref())
@@ -2277,10 +2605,19 @@ async fn authorize_moderation_read(
         Some(q) if !q.is_empty() => format!("{path}?{q}"),
         _ => path.to_string(),
     };
-    let url = nip98_expected_url(&state.config.relay_url, &tenant, &path_with_query);
-    let (pubkey, event_id_bytes) =
-        verify_bridge_auth(headers, "GET", &url, None, state.config.require_auth_token)?;
-    check_nip98_replay(state, &tenant, event_id_bytes).await?;
+    let verified = authenticate_bridge_request(
+        state,
+        &tenant,
+        headers,
+        "GET",
+        &path_with_query,
+        None,
+        state.config.require_auth_token,
+        false,
+        &[buzz_auth::Scope::AdminUsers],
+    )
+    .await?;
+    let pubkey = verified.pubkey;
     let pubkey_bytes = pubkey.to_bytes().to_vec();
 
     crate::handlers::moderation_authz::authorize_moderation_action(
@@ -2298,6 +2635,30 @@ async fn authorize_moderation_read(
             "restricted: moderator access required",
         )
     })?;
+
+    let provider_context = principal_context(
+        &verified.principal,
+        bridge_correlation_id(verified.event_id_bytes),
+        None,
+    );
+    let resource = named_resource(
+        &provider_context,
+        ResourceKind::Administration,
+        format!("moderation:{path}"),
+        None,
+    )
+    .map_err(|error| provider_api_error(&error))?;
+    gate_operation(
+        state,
+        provider_context,
+        verified.principal,
+        Operation::Administration,
+        resource,
+        Some(verified.event_id_bytes),
+        "moderation_read_allowed",
+    )
+    .await
+    .map_err(|error| provider_api_error(&error))?;
 
     Ok(tenant)
 }
@@ -2456,6 +2817,26 @@ mod tests {
             .expect("sign auth event")
             .id
             .to_bytes()
+    }
+
+    #[test]
+    fn remediation_error_is_structured_and_uses_422() {
+        let error = GateError::RemediationRequired {
+            decision_id: buzz_provider::DecisionId::new("dlp-remediation-1").expect("decision id"),
+            code: buzz_provider::OutcomeCode::new("remove_secret").expect("outcome code"),
+            public_message: buzz_provider::PublicMessage::new(
+                "Remove the secret and sign a new event",
+            )
+            .expect("public message"),
+        };
+
+        let (status, Json(body)) = provider_api_error(&error);
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["remediationRequired"], true);
+        assert_eq!(body["code"], "remove_secret");
+        assert_eq!(body["decisionId"], "dlp-remediation-1");
+        assert_eq!(body["error"], "Remove the secret and sign a new event");
     }
 
     #[test]

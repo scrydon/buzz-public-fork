@@ -16,9 +16,11 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use buzz_core::TenantContext;
+use buzz_provider::{Operation, ResourceKind};
 
 use crate::{
     api::{api_error, bridge, internal_error},
+    provider_gate::{gate_operation, named_resource, principal_context},
     state::AppState,
 };
 
@@ -61,11 +63,19 @@ async fn authorize_workflow_read(
         })?;
 
     let path_with_query = request_path(path, raw_query);
-    let url = bridge::nip98_expected_url(&state.config.relay_url, &tenant, &path_with_query);
-    let (pubkey, event_id_bytes) =
-        bridge::verify_bridge_auth(headers, "GET", &url, None, state.config.require_auth_token)?;
-    bridge::enforce_http_admission(state, &tenant, &pubkey).await?;
-    bridge::check_nip98_replay(state, &tenant, event_id_bytes).await?;
+    let verified = bridge::authenticate_bridge_request(
+        state,
+        &tenant,
+        headers,
+        "GET",
+        &path_with_query,
+        None,
+        state.config.require_auth_token,
+        false,
+        &[buzz_auth::Scope::JobsRead],
+    )
+    .await?;
+    let pubkey = verified.pubkey;
 
     let pubkey_bytes = pubkey.to_bytes().to_vec();
     let auth_tag = headers
@@ -102,6 +112,30 @@ async fn authorize_workflow_read(
             "workflow is not accessible",
         ));
     }
+
+    let provider_context = principal_context(
+        &verified.principal,
+        bridge::bridge_correlation_id(verified.event_id_bytes),
+        None,
+    );
+    let resource = named_resource(
+        &provider_context,
+        ResourceKind::Workflow,
+        format!("workflow:{workflow_id}"),
+        Some(channel_id),
+    )
+    .map_err(|error| bridge::provider_api_error(&error))?;
+    gate_operation(
+        state,
+        provider_context,
+        verified.principal,
+        Operation::HistoryRead,
+        resource,
+        Some(verified.event_id_bytes),
+        "workflow_read_allowed",
+    )
+    .await
+    .map_err(|error| bridge::provider_api_error(&error))?;
 
     Ok(tenant)
 }

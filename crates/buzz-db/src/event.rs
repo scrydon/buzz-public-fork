@@ -1336,10 +1336,31 @@ pub async fn insert_event_with_thread_metadata(
     channel_id: Option<Uuid>,
     thread_meta: Option<ThreadMetadataParams<'_>>,
 ) -> Result<(StoredEvent, bool)> {
+    insert_event_with_thread_metadata_and_hook(
+        pool,
+        community_id,
+        event,
+        channel_id,
+        thread_meta,
+        None,
+    )
+    .await
+}
+
+/// Atomically insert an event, thread metadata, and optional commit-hook work.
+pub async fn insert_event_with_thread_metadata_and_hook(
+    pool: &PgPool,
+    community_id: CommunityId,
+    event: &Event,
+    channel_id: Option<Uuid>,
+    thread_meta: Option<ThreadMetadataParams<'_>>,
+    commit_hook: Option<&dyn crate::event_commit::EventCommitHook>,
+) -> Result<(StoredEvent, bool)> {
     let mut tx = pool.begin().await?;
     let result =
         insert_event_with_thread_metadata_tx(&mut tx, community_id, event, channel_id, thread_meta)
             .await?;
+    crate::event_commit::run_event_commit_hook(commit_hook, &mut tx, &result.0, result.1).await?;
     tx.commit().await?;
     Ok(result)
 }
@@ -1359,6 +1380,33 @@ pub async fn insert_reaction_event_with_thread_metadata(
     target_event_id: &[u8],
     actor_pubkey: &[u8],
     emoji: &str,
+) -> Result<ReactionEventInsertOutcome> {
+    insert_reaction_event_with_thread_metadata_and_hook(
+        pool,
+        community_id,
+        reaction_event,
+        channel_id,
+        thread_meta,
+        target_event_id,
+        actor_pubkey,
+        emoji,
+        None,
+    )
+    .await
+}
+
+/// Atomically insert a reaction, its event, and optional commit-hook work.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_reaction_event_with_thread_metadata_and_hook(
+    pool: &PgPool,
+    community_id: CommunityId,
+    reaction_event: &Event,
+    channel_id: Option<Uuid>,
+    thread_meta: Option<ThreadMetadataParams<'_>>,
+    target_event_id: &[u8],
+    actor_pubkey: &[u8],
+    emoji: &str,
+    commit_hook: Option<&dyn crate::event_commit::EventCommitHook>,
 ) -> Result<ReactionEventInsertOutcome> {
     let mut tx = pool.begin().await?;
 
@@ -1403,6 +1451,9 @@ pub async fn insert_reaction_event_with_thread_metadata(
         thread_meta,
     )
     .await?;
+
+    crate::event_commit::run_event_commit_hook(commit_hook, &mut tx, &stored_event, was_inserted)
+        .await?;
 
     tx.commit().await?;
 

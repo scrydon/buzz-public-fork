@@ -33,11 +33,16 @@ use uuid::Uuid;
 use buzz_auth::generate_challenge;
 use buzz_core::tenant::TenantContext;
 use buzz_db::channel::MemberRole;
+use buzz_provider::{Operation, ResourceKind};
 
 use buzz_core::StoredEvent;
 use buzz_pubsub::EventTopic;
 
 use crate::audio::room::PeerCtrl;
+use crate::provider_gate::{
+    authenticate_principal, correlation_from_event, gate_operation, named_resource,
+    principal_context, resolve_ws_principal,
+};
 use crate::state::{run_registered_community_connection, AppState, CommunityConnectionControl};
 
 /// Maximum binary frame size: 4 KB is generous for a single Opus packet.
@@ -154,14 +159,22 @@ async fn handle_audio_connection(
     let registry = Arc::clone(&state.community_connections);
     let check_state = Arc::clone(&state);
     let run_state = Arc::clone(&state);
+    let connection_id = Uuid::new_v4();
     run_registered_community_connection(
         &registry,
-        Uuid::new_v4(),
+        connection_id,
         community_id,
         control,
         move || async move { check_state.db.is_community_active(community_id).await },
         move |control| {
-            handle_active_audio_connection(socket, run_state, tenant, channel_id, control)
+            handle_active_audio_connection(
+                socket,
+                run_state,
+                tenant,
+                channel_id,
+                connection_id,
+                control,
+            )
         },
     )
     .await;
@@ -172,6 +185,7 @@ async fn handle_active_audio_connection(
     state: Arc<AppState>,
     tenant: TenantContext,
     channel_id: Uuid,
+    connection_id: Uuid,
     control: CommunityConnectionControl,
 ) {
     let cancel = control.cancellation_token();
@@ -222,6 +236,7 @@ async fn handle_active_audio_connection(
     let auth_tag_json = crate::handlers::auth::extract_auth_tag_json(&auth_msg.event);
 
     let relay_url = crate::api::bridge::nip42_expected_relay_url(&state.config.relay_url, &tenant);
+    let auth_event = auth_msg.event.clone();
     let auth_ctx = match state
         .auth
         .verify_auth_event(auth_msg.event, &challenge, &relay_url)
@@ -245,6 +260,77 @@ async fn handle_active_audio_connection(
     let pubkey_hex = pubkey.to_hex();
     let pubkey_bytes = pubkey.to_bytes().to_vec();
     let parent_channel_id = auth_msg.parent_channel_id;
+
+    let principal = match resolve_ws_principal(
+        &state,
+        &tenant,
+        connection_id,
+        &auth_event,
+        &auth_ctx,
+    )
+    .await
+    {
+        Ok(principal) => principal,
+        Err(error) => {
+            warn!(channel_id = %channel_id, error = ?error, "audio principal resolution failed");
+            let _ = ws_send
+                .send(WsMessage::Text(
+                    serde_json::json!({"type":"error","message":error.client_message()})
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            return;
+        }
+    };
+    let provider_context = principal_context(
+        &principal,
+        correlation_from_event(&auth_event),
+        Some(connection_id),
+    );
+    let resource = match named_resource(
+        &provider_context,
+        ResourceKind::AudioRoom,
+        format!("audio:{channel_id}"),
+        Some(channel_id),
+    ) {
+        Ok(resource) => resource,
+        Err(error) => {
+            warn!(channel_id = %channel_id, error = ?error, "audio provider resource failed");
+            return;
+        }
+    };
+    if let Err(error) = authenticate_principal(
+        &state,
+        provider_context.clone(),
+        principal.clone(),
+        Some(auth_event.id.to_bytes()),
+    )
+    .await
+    {
+        warn!(channel_id = %channel_id, error = ?error, "audio authentication policy denied");
+        return;
+    }
+    if let Err(error) = gate_operation(
+        &state,
+        provider_context,
+        principal.clone(),
+        Operation::AudioJoin,
+        resource,
+        Some(auth_event.id.to_bytes()),
+        "audio_join_allowed",
+    )
+    .await
+    {
+        warn!(channel_id = %channel_id, error = ?error, "audio join policy denied");
+        return;
+    }
+    let _provider_registration = state.conn_manager.register_provider_connection(
+        connection_id,
+        tenant.community(),
+        principal,
+        cancel.clone(),
+    );
 
     if crate::api::relay_members::enforce_relay_membership(
         &state,
