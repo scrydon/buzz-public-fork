@@ -2,8 +2,12 @@ import { z } from "zod";
 
 import type { Identity } from "@/shared/api/identityTypes";
 import type { RelayEvent } from "@/shared/api/types";
+import { createComponentExtensionRegistry } from "./componentRegistry";
 import type { ClientProviderOverrides } from "./registry";
+import { scrydonResourceReferenceExtension } from "./ScrydonResourceReference";
+import { createScrydonResourceProvider } from "./scrydonResourceProvider";
 import type {
+  ComponentExtensionRegistry,
   IdentityBridge,
   ProductShellProvider,
   SignRelayEventInput,
@@ -73,6 +77,8 @@ const errorResponseSchema = z.strictObject({
 export type ScrydonClientProviderConfig = {
   apiBaseUrl: string;
   communityId: string;
+  navigationOrigins: readonly string[];
+  resourceOrigin: string;
   tenantHost: string;
   relayUrl: string;
   productName: string;
@@ -82,7 +88,9 @@ export type ScrydonClientProviderConfig = {
 type StoragePort = Pick<Storage, "getItem" | "setItem">;
 
 type ScrydonClientProviderDependencies = {
+  components: ComponentExtensionRegistry;
   fetch: typeof globalThis.fetch;
+  openExternal?: (href: string) => Promise<void>;
   storage: StoragePort;
   randomUuid: () => string;
   productShell: ProductShellProvider;
@@ -139,6 +147,55 @@ function normalizedApiBaseUrl(value: string, allowInsecure: boolean): string {
     );
   }
   return parsed.origin;
+}
+
+function normalizedHttpsOrigin(value: string, name: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`${name} must be an absolute URL`);
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username ||
+    parsed.password ||
+    parsed.pathname !== "/" ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    throw new Error(`${name} must be a credential-free HTTPS origin`);
+  }
+  return parsed.origin;
+}
+
+function defaultResourceOrigin(apiBaseUrl: string): string {
+  const parsed = new URL(apiBaseUrl);
+  parsed.protocol = "https:";
+  return parsed.origin;
+}
+
+function normalizedNavigationOrigins(
+  value: unknown,
+  apiBaseUrl: string,
+): readonly string[] {
+  const candidates =
+    typeof value === "string" && value.trim()
+      ? value.split(",").map((origin) => origin.trim())
+      : apiBaseUrl.startsWith("https:")
+        ? [apiBaseUrl]
+        : [];
+  return [
+    ...new Set(
+      candidates
+        .filter(Boolean)
+        .map((origin) =>
+          normalizedHttpsOrigin(origin, "VITE_SCRYDON_NAVIGATION_ORIGINS"),
+        ),
+    ),
+  ]
+    .sort()
+    .slice(0, 16);
 }
 
 function normalizedRelayUrl(
@@ -207,10 +264,24 @@ export function scrydonClientProviderConfigFromEnvironment(
     typeof configuredProductName === "string" && configuredProductName.trim()
       ? configuredProductName.trim().slice(0, 128)
       : "Scrydon";
+  const configuredResourceOrigin = environment.VITE_SCRYDON_RESOURCE_ORIGIN;
+  const resourceOrigin = normalizedHttpsOrigin(
+    typeof configuredResourceOrigin === "string" &&
+      configuredResourceOrigin.trim()
+      ? configuredResourceOrigin.trim()
+      : defaultResourceOrigin(apiBaseUrl),
+    "VITE_SCRYDON_RESOURCE_ORIGIN",
+  );
+  const navigationOrigins = normalizedNavigationOrigins(
+    environment.VITE_SCRYDON_NAVIGATION_ORIGINS,
+    apiBaseUrl,
+  );
 
   return {
     apiBaseUrl,
     communityId,
+    navigationOrigins,
+    resourceOrigin,
     tenantHost,
     relayUrl,
     productName,
@@ -232,6 +303,19 @@ function normalizedConfig(
       input.allowInsecureDevelopmentUrls,
     ),
     communityId: z.uuid().parse(input.communityId),
+    navigationOrigins: [
+      ...new Set(
+        input.navigationOrigins.map((origin) =>
+          normalizedHttpsOrigin(origin, "navigation origin"),
+        ),
+      ),
+    ]
+      .sort()
+      .slice(0, 16),
+    resourceOrigin: normalizedHttpsOrigin(
+      input.resourceOrigin,
+      "resource origin",
+    ),
     tenantHost,
     relayUrl: normalizedRelayUrl(
       input.relayUrl,
@@ -368,7 +452,12 @@ export function createScrydonClientProviderOverrides(
 ): ClientProviderOverrides {
   const config = normalizedConfig(input);
   const dependencies: ScrydonClientProviderDependencies = {
+    components:
+      dependencyOverrides.components ?? createComponentExtensionRegistry(),
     fetch: dependencyOverrides.fetch ?? window.fetch.bind(window),
+    ...(dependencyOverrides.openExternal
+      ? { openExternal: dependencyOverrides.openExternal }
+      : {}),
     storage: dependencyOverrides.storage ?? window.localStorage,
     randomUuid: dependencyOverrides.randomUuid ?? (() => crypto.randomUUID()),
     productShell: dependencyOverrides.productShell ?? productShell,
@@ -380,7 +469,16 @@ export function createScrydonClientProviderOverrides(
   );
   let expectedPublicKey: string | undefined;
 
-  async function post(path: string, body: unknown): Promise<unknown> {
+  async function post(
+    path: string,
+    body: unknown,
+    options: {
+      errorPrefix?: "collaboration.resource" | "collaboration.signing";
+      resetIdentityOnConflict?: boolean;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<unknown> {
+    const errorPrefix = options.errorPrefix ?? "collaboration.signing";
     let response: Response;
     try {
       response = await dependencies.fetch(new URL(path, config.apiBaseUrl), {
@@ -394,12 +492,17 @@ export function createScrydonClientProviderOverrides(
         credentials: "include",
         redirect: "error",
         referrerPolicy: "no-referrer",
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: options.signal
+          ? AbortSignal.any([
+              options.signal,
+              AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+            ])
+          : AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
     } catch {
       throw new ScrydonClientRequestError(
         503,
-        "collaboration.signing.unavailable",
+        `${errorPrefix}.unavailable`,
         "Scrydon collaboration is temporarily unavailable.",
         true,
       );
@@ -411,13 +514,16 @@ export function createScrydonClientProviderOverrides(
     } catch {
       throw new ScrydonClientRequestError(
         503,
-        "collaboration.signing.invalid_response",
+        `${errorPrefix}.invalid_response`,
         "Scrydon collaboration returned an invalid response.",
         true,
       );
     }
     if (!response.ok) {
-      if (response.status === 401 || response.status === 409) {
+      if (
+        options.resetIdentityOnConflict !== false &&
+        (response.status === 401 || response.status === 409)
+      ) {
         expectedPublicKey = undefined;
       }
       const parsed = errorResponseSchema.safeParse(decoded);
@@ -431,7 +537,7 @@ export function createScrydonClientProviderOverrides(
       }
       throw new ScrydonClientRequestError(
         response.status,
-        "collaboration.signing.request_failed",
+        `${errorPrefix}.request_failed`,
         "The Scrydon collaboration request was refused.",
         response.status >= 500,
       );
@@ -539,11 +645,31 @@ export function createScrydonClientProviderOverrides(
     },
   };
 
+  const scrydonShell = scrydonProductShell(
+    dependencies.productShell,
+    config.productName,
+  );
+  const references = createScrydonResourceProvider({
+    device,
+    navigationOrigins: config.navigationOrigins,
+    productShell: scrydonShell,
+    resourceOrigin: config.resourceOrigin,
+    post: (path, body, signal) =>
+      post(path, body, {
+        errorPrefix: "collaboration.resource",
+        resetIdentityOnConflict: false,
+        ...(signal ? { signal } : {}),
+      }),
+    ...(dependencies.openExternal
+      ? { openExternal: dependencies.openExternal }
+      : {}),
+  });
+  dependencies.components.registerReference(scrydonResourceReferenceExtension);
+
   return {
+    components: dependencies.components,
     identity,
-    productShell: scrydonProductShell(
-      dependencies.productShell,
-      config.productName,
-    ),
+    productShell: scrydonShell,
+    references,
   };
 }

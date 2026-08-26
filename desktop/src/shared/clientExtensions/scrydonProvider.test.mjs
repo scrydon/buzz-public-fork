@@ -64,6 +64,9 @@ function config() {
     VITE_SCRYDON_TENANT_HOST: "COLLABORATION.EXAMPLE.TEST",
     VITE_SCRYDON_RELAY_URL: "wss://collaboration.example.test",
     VITE_SCRYDON_PRODUCT_NAME: "Scrydon Collaboration",
+    VITE_SCRYDON_RESOURCE_ORIGIN: "https://platform.example.test",
+    VITE_SCRYDON_NAVIGATION_ORIGINS:
+      "https://analytics.example.test,https://agentic.example.test",
   });
 }
 
@@ -108,6 +111,11 @@ test("compiled profile parsing preserves stock and rejects unsafe tenant URLs", 
   assert.deepEqual(config(), {
     apiBaseUrl: "https://platform.example.test",
     communityId: COMMUNITY_ID,
+    navigationOrigins: [
+      "https://agentic.example.test",
+      "https://analytics.example.test",
+    ],
+    resourceOrigin: "https://platform.example.test",
     tenantHost: "collaboration.example.test",
     relayUrl: "wss://collaboration.example.test/",
     productName: "Scrydon Collaboration",
@@ -259,4 +267,162 @@ test("managed identity keeps server failures bounded and fails relay switching c
     },
   );
   await assert.rejects(oversized.identity.getIdentity(), /invalid response/);
+});
+
+test("resource references persist only opaque links and re-authorize navigation", async () => {
+  const bindingId = "01981274-2f80-7c9e-889d-e78bb10c8fba";
+  const href = `https://platform.example.test/api/collaboration/resources/v1/table/${bindingId}`;
+  const calls = [];
+  const opened = [];
+  const overrides = createScrydonClientProviderOverrides(
+    config(),
+    productShell(),
+    {
+      fetch: async (url, init) => {
+        const body = JSON.parse(init.body);
+        calls.push({ url: String(url), body });
+        if (String(url).endsWith("/resources/search")) {
+          return json({
+            protocol: "scrydon-collaboration-client/v1",
+            result: {
+              status: "available",
+              items: [
+                {
+                  reference: { kind: "table", href },
+                  displayLabel: "Customers",
+                  subtitle: "12 rows",
+                  iconKey: "table",
+                },
+              ],
+            },
+          });
+        }
+        return json({
+          protocol: "scrydon-collaboration-client/v1",
+          result: {
+            status: "available",
+            resources: [
+              {
+                status: "available",
+                reference: { kind: "table", href },
+                representation: {
+                  kind: "display",
+                  displayLabel: "Customers",
+                  subtitle: "12 rows",
+                  navigationHref:
+                    "https://analytics.example.test/tables/table-1",
+                },
+              },
+            ],
+          },
+        });
+      },
+      openExternal: async (url) => opened.push(url),
+      storage: storage(),
+      randomUuid: () => "01981274-2f80-7c9e-889d-e78bb10c8fb9",
+    },
+  );
+  const context = {
+    channelId: "channel-1",
+    channelType: "stream",
+    surface: "composer",
+  };
+
+  const results = await overrides.references.search({
+    query: "cust",
+    context,
+    limit: 10,
+  });
+  assert.deepEqual(results, [
+    {
+      reference: { href, id: bindingId, kind: "table", version: 1 },
+      displayName: "Customers",
+      secondaryLabel: "12 rows",
+    },
+  ]);
+  assert.deepEqual(
+    await overrides.references.hydrate({
+      reference: results[0].reference,
+      context: { ...context, surface: "message" },
+    }),
+    {
+      state: "available",
+      displayName: "Customers",
+      secondaryLabel: "12 rows",
+    },
+  );
+  assert.equal(
+    await overrides.references.open({
+      reference: results[0].reference,
+      context: { ...context, surface: "message" },
+    }),
+    true,
+  );
+
+  assert.equal(opened[0], "https://analytics.example.test/tables/table-1");
+  assert.deepEqual(calls[0].body.kinds, [
+    "data_source",
+    "file",
+    "knowledge_base",
+    "table",
+    "workflow",
+  ]);
+  assert.equal(calls[0].body.channelId, "channel-1");
+  assert.equal(calls[1].body.purpose, "render");
+  assert.equal(calls[2].body.purpose, "navigate");
+  assert.equal(JSON.stringify(calls).includes("table-1"), false);
+  assert.equal(
+    overrides.references.parseHref(
+      href.replace("platform.example.test", "attacker.example.test"),
+    ),
+    null,
+  );
+});
+
+test("resource navigation rejects destinations outside the product allowlist", async () => {
+  const bindingId = "01981274-2f80-7c9e-889d-e78bb10c8fba";
+  const href = `https://platform.example.test/api/collaboration/resources/v1/workflow/${bindingId}`;
+  let opened = false;
+  const overrides = createScrydonClientProviderOverrides(
+    config(),
+    productShell(),
+    {
+      fetch: async () =>
+        json({
+          protocol: "scrydon-collaboration-client/v1",
+          result: {
+            status: "available",
+            resources: [
+              {
+                status: "available",
+                reference: { kind: "workflow", href },
+                representation: {
+                  kind: "display",
+                  displayLabel: "Deploy",
+                  navigationHref: "https://attacker.example.test/phish",
+                },
+              },
+            ],
+          },
+        }),
+      openExternal: async () => {
+        opened = true;
+      },
+      storage: storage(),
+      randomUuid: () => "01981274-2f80-7c9e-889d-e78bb10c8fb9",
+    },
+  );
+
+  assert.equal(
+    await overrides.references.open({
+      reference: { href, id: bindingId, kind: "workflow", version: 1 },
+      context: {
+        channelId: "channel-1",
+        channelType: "stream",
+        surface: "message",
+      },
+    }),
+    false,
+  );
+  assert.equal(opened, false);
 });

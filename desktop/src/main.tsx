@@ -136,10 +136,12 @@ async function installCompiledClientProvider() {
   } = await import("@/shared/clientExtensions/scrydonProvider");
   const config = scrydonClientProviderConfigFromEnvironment(import.meta.env);
   if (!config) return;
+  const currentProviders = getClientProviders();
   configureClientProviders(
     createScrydonClientProviderOverrides(
       config,
-      getClientProviders().productShell,
+      currentProviders.productShell,
+      { components: currentProviders.components },
     ),
   );
 }
