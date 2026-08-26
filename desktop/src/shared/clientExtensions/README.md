@@ -31,3 +31,24 @@ Registering an event kind only enables client querying and rendering; it never g
 publication authority or bypasses the relay's admission and policy providers.
 Product capability manifests are explicit and versioned so browser builds can remove
 native-only surfaces before they invoke Tauri APIs.
+
+## Scrydon managed identity
+
+Scrydon distributions opt in at compile time with
+`VITE_BUZZ_PROVIDER_PROFILE=scrydon`. The adapter replaces only identity,
+signing, and the related capability declarations; stock builds continue to use
+the Tauri keyring and every other upstream provider unchanged.
+
+The Scrydon profile requires these non-secret build values:
+
+- `VITE_SCRYDON_API_URL` — credential-free HTTPS origin for API Platform.
+- `VITE_SCRYDON_COMMUNITY_ID` — the configured Scrydon collaboration UUID.
+- `VITE_SCRYDON_TENANT_HOST` — canonical relay tenant hostname.
+- `VITE_SCRYDON_RELAY_URL` — tenant-bound WSS URL used by the native relay client.
+- `VITE_SCRYDON_PRODUCT_NAME` — optional product label; defaults to `Scrydon`.
+
+The adapter sends the live webview session with `credentials: include`; it never
+receives, stores, imports, or exports a Nostr private key. A random, non-secret
+device reference is persisted in local storage and bound server-side to the
+Better Auth session, organization, tenant, and managed public key. Insecure HTTP
+and WS URLs are accepted only by Vite development builds.

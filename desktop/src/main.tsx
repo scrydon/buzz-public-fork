@@ -22,6 +22,10 @@ import { recoverLocalStorageQuotaOnStartup } from "@/shared/lib/localStorageQuot
 import { startLocalStorageSweep } from "@/shared/lib/localStorageSweep";
 import { initializeConversationDensityPreference } from "@/shared/lib/conversationDensityPreference";
 import { initializeFontSizePreference } from "@/shared/lib/fontSizePreference";
+import {
+  configureClientProviders,
+  getClientProviders,
+} from "@/shared/clientExtensions";
 
 type E2eWindow = Window & {
   __BUZZ_E2E__?: unknown;
@@ -122,6 +126,24 @@ async function installE2eBridgeIfConfigured() {
   maybeInstallE2eTauriMocks();
 }
 
+async function installCompiledClientProvider() {
+  const profile =
+    import.meta.env.VITE_BUZZ_PROVIDER_PROFILE?.trim().toLowerCase();
+  if (!profile || profile === "stock") return;
+  const {
+    createScrydonClientProviderOverrides,
+    scrydonClientProviderConfigFromEnvironment,
+  } = await import("@/shared/clientExtensions/scrydonProvider");
+  const config = scrydonClientProviderConfigFromEnvironment(import.meta.env);
+  if (!config) return;
+  configureClientProviders(
+    createScrydonClientProviderOverrides(
+      config,
+      getClientProviders().productShell,
+    ),
+  );
+}
+
 async function bootstrap() {
   resetDevWebviewStateFromUrl();
   configureDevE2eBridgeFromUrl();
@@ -129,6 +151,7 @@ async function bootstrap() {
   initializeConversationDensityPreference();
   initializeFontSizePreference();
   startLocalStorageSweep();
+  await installCompiledClientProvider();
   await installE2eBridgeIfConfigured();
   await migrateLegacyCommunityStorageBeforeRender();
   renderApp();
