@@ -31,7 +31,7 @@ use crate::connection::{AuthState, ConnectionState};
 use crate::protocol::RelayMessage;
 use crate::provider_gate::{
     correlation_from_event, event_resource, gate_operation, principal_context, record_outcome,
-    remediation_client_message, GateError,
+    remediation_client_message, GateError, OutcomeDecisionRefs,
 };
 use crate::state::AppState;
 
@@ -536,7 +536,7 @@ async fn dispatch_managed_agent_mentions(
             return;
         }
     };
-    if let Err(error) = gate_operation(
+    let dispatch_authorization = match gate_operation(
         state,
         context.clone(),
         principal.clone(),
@@ -547,10 +547,14 @@ async fn dispatch_managed_agent_mentions(
     )
     .await
     {
-        warn!(error = ?error, "managed-agent dispatch denied");
-        metrics::counter!("buzz_provider_agent_dispatch_total", "outcome" => "denied").increment(1);
-        return;
-    }
+        Ok(allowed) => allowed,
+        Err(error) => {
+            warn!(error = ?error, "managed-agent dispatch denied");
+            metrics::counter!("buzz_provider_agent_dispatch_total", "outcome" => "denied")
+                .increment(1);
+            return;
+        }
+    };
 
     let result = state
         .providers
@@ -581,15 +585,15 @@ async fn dispatch_managed_agent_mentions(
             metrics::counter!("buzz_provider_agent_dispatch_total", "outcome" => "ignored")
                 .increment(1);
         }
-        AgentDispatchResult::Accepted { dispatch_id, .. } => {
+        AgentDispatchResult::Accepted { .. } => {
             if let Err(error) = record_outcome(
                 state,
                 context,
-                principal.principal_id,
+                principal.clone(),
                 Operation::AgentDispatch,
                 resource,
                 DecisionEffect::Accepted,
-                dispatch_id,
+                OutcomeDecisionRefs::authorization(dispatch_authorization.decision_id.clone()),
                 Some(stored_event.event.id.to_bytes()),
                 "agent_dispatched",
             )
@@ -606,11 +610,12 @@ async fn dispatch_managed_agent_mentions(
             if let Err(error) = record_outcome(
                 state,
                 context,
-                principal.principal_id,
+                principal,
                 Operation::AgentDispatch,
                 resource,
                 DecisionEffect::Rejected,
-                decision_id,
+                OutcomeDecisionRefs::authorization(dispatch_authorization.decision_id)
+                    .with_agent(decision_id),
                 Some(stored_event.event.id.to_bytes()),
                 code.as_str(),
             )
@@ -1841,6 +1846,7 @@ mod tests {
             subject_id: buzz_provider::SubjectId::new("observer-test").expect("subject id"),
             actor_kind: buzz_provider::ActorKind::Agent,
             verified_pubkey: agent.public_key().to_bytes(),
+            authority_binding: None,
             scopes: buzz_provider::BoundedVec::default(),
             session_id: None,
             session_generation: 0,

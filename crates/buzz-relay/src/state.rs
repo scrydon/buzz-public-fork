@@ -146,6 +146,11 @@ fn revocation_selector_matches(
         .is_some_and(|value| value != conn_id)
         || command
             .selector
+            .subject_id
+            .as_ref()
+            .is_some_and(|value| value != &principal.subject_id)
+        || command
+            .selector
             .principal_id
             .as_ref()
             .is_some_and(|value| value != &principal.principal_id)
@@ -421,6 +426,7 @@ impl ConnectionManager {
                 subject_id,
                 actor_kind: buzz_provider::ActorKind::Unclassified,
                 verified_pubkey,
+                authority_binding: None,
                 scopes: buzz_provider::BoundedVec::default(),
                 session_id: None,
                 session_generation: 0,
@@ -1888,6 +1894,7 @@ mod tests {
             subject_id: buzz_provider::SubjectId::new("subject:test").expect("subject id"),
             actor_kind: buzz_provider::ActorKind::Human,
             verified_pubkey: [7u8; 32],
+            authority_binding: None,
             scopes: buzz_provider::BoundedVec::default(),
             session_id: None,
             session_generation: 4,
@@ -1902,6 +1909,7 @@ mod tests {
             selector: buzz_provider::RevocationSelector {
                 community_id: *community_id.as_uuid(),
                 connection_id: None,
+                subject_id: None,
                 principal_id: Some(principal_id.clone()),
                 session_id: None,
                 verified_pubkey: None,
@@ -1950,6 +1958,7 @@ mod tests {
                     .expect("subject id"),
                 actor_kind: buzz_provider::ActorKind::Human,
                 verified_pubkey: [8u8; 32],
+                authority_binding: None,
                 scopes: buzz_provider::BoundedVec::default(),
                 session_id: None,
                 session_generation: 1,
@@ -1963,6 +1972,7 @@ mod tests {
             selector: buzz_provider::RevocationSelector {
                 community_id: *community_id.as_uuid(),
                 connection_id: Some(conn_id),
+                subject_id: None,
                 principal_id: None,
                 session_id: None,
                 verified_pubkey: None,

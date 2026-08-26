@@ -154,6 +154,23 @@ async fn main() -> anyhow::Result<()> {
         anyhow::anyhow!("Configuration error: {e}")
     })?;
     let relay_keypair = relay_keypair_from_config(config.relay_private_key.as_deref())?;
+    let scrydon_providers = match buzz_provider_scrydon::ScrydonProviderConfig::from_env()
+        .map_err(|error| anyhow::anyhow!("Scrydon provider configuration failed: {error}"))?
+    {
+        Some(provider_config) => {
+            let providers = buzz_provider_scrydon::provider_set(provider_config)
+                .map_err(|error| anyhow::anyhow!("Scrydon provider startup failed: {error}"))?;
+            info!(
+                provider_profile = "scrydon",
+                "Buzz provider profile selected"
+            );
+            Some(providers)
+        }
+        None => {
+            info!(provider_profile = "stock", "Buzz provider profile selected");
+            None
+        }
+    };
     info!(
         bind_addr = %config.bind_addr,
         relay_url = %config.relay_url,
@@ -453,6 +470,10 @@ async fn main() -> anyhow::Result<()> {
         relay_keypair,
         media_storage,
     );
+    let app_state = match scrydon_providers {
+        Some(providers) => app_state.with_providers(providers),
+        None => app_state,
+    };
     let state = Arc::new(app_state);
     tokio::spawn(buzz_relay::provider_runtime::run_revocation_worker(
         Arc::clone(&state),

@@ -44,6 +44,7 @@ fn resolution_request(context: RequestContext) -> PrincipalResolutionRequest {
         context,
         verified_pubkey: [7; 32],
         mechanism: AuthMechanism::Nip42,
+        authentication_event_id: Some([8; 32]),
         upstream_scopes: BoundedVec::new(vec![ScopeName::new("messages:read").unwrap()]).unwrap(),
         assertion: Some(OpaqueAssertion::new("single-use-assertion").unwrap()),
     }
@@ -98,6 +99,8 @@ async fn stock_provider_set_preserves_default_behavior() {
             resource: resource.clone(),
             event: Arc::clone(&signed_event),
             event_digest: signed_event.id.to_bytes(),
+            classification: None,
+            projection_digest: None,
             classifications: BoundedVec::default(),
         })
         .await
@@ -111,6 +114,8 @@ async fn stock_provider_set_preserves_default_behavior() {
             resource: resource.clone(),
             event: Arc::clone(&signed_event),
             event_digest: [9; 32],
+            classification: None,
+            projection_digest: None,
             classifications: BoundedVec::default(),
         })
         .await
@@ -142,11 +147,14 @@ async fn stock_provider_set_preserves_default_behavior() {
         .compliance
         .record(&ComplianceRecord {
             context: context.clone(),
-            principal_id: principal.principal_id.clone(),
+            principal: principal.clone(),
             operation: Operation::EventWrite,
             resource: resource.clone(),
             effect: DecisionEffect::Accepted,
-            decision_id: value("buzz-default-allow"),
+            authorization_decision_id: Some(value("buzz-default-allow")),
+            content_decision_id: None,
+            revocation_decision_id: None,
+            agent_decision_id: None,
             event_id: Some(signed_event.id.to_bytes()),
             outcome_code: value("stored"),
         })
@@ -244,6 +252,7 @@ impl RevocationProvider for FakeRevocationProvider {
             selector: RevocationSelector {
                 community_id: self.1,
                 connection_id: Some(Uuid::new_v4()),
+                subject_id: None,
                 principal_id: None,
                 session_id: None,
                 verified_pubkey: None,
@@ -329,6 +338,8 @@ async fn provider_set_dispatches_every_seam_to_replacements() {
                 resource: resource.clone(),
                 event: Arc::clone(&signed_event),
                 event_digest: signed_event.id.to_bytes(),
+                classification: None,
+                projection_digest: None,
                 classifications: BoundedVec::default(),
             })
             .await
@@ -357,11 +368,14 @@ async fn provider_set_dispatches_every_seam_to_replacements() {
         .compliance
         .record(&ComplianceRecord {
             context: context.clone(),
-            principal_id: principal.principal_id.clone(),
+            principal: principal.clone(),
             operation: Operation::EventWrite,
             resource: resource.clone(),
             effect: DecisionEffect::Rejected,
-            decision_id: value("dlp-deny-1"),
+            authorization_decision_id: None,
+            content_decision_id: Some(value("dlp-deny-1")),
+            revocation_decision_id: None,
+            agent_decision_id: None,
             event_id: Some(signed_event.id.to_bytes()),
             outcome_code: value("dlp_denied"),
         })
@@ -397,6 +411,7 @@ fn malformed_version_and_tenant_bindings_fail_closed() {
     let selector = RevocationSelector {
         community_id: Uuid::new_v4(),
         connection_id: None,
+        subject_id: None,
         principal_id: None,
         session_id: None,
         verified_pubkey: None,

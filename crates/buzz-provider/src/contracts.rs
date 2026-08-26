@@ -15,6 +15,8 @@ pub const CONTRACT_VERSION: u16 = 1;
 pub const MAX_SCOPES: usize = 64;
 /// Maximum number of classification labels attached to one decision.
 pub const MAX_CLASSIFICATIONS: usize = 32;
+/// Maximum number of classification compartments carried by one resource projection.
+pub const MAX_COMPARTMENTS: usize = 64;
 /// Maximum number of managed agents dispatched from one accepted event.
 pub const MAX_DISPATCH_AGENTS: usize = 32;
 
@@ -42,6 +44,62 @@ pub type OutcomeCode = BoundedString<64>;
 pub type PublicMessage = BoundedString<512>;
 /// An opaque dispatch identifier returned by an agent provider.
 pub type DispatchId = BoundedString<256>;
+/// Opaque provider-owned principal record identifier used for live re-resolution.
+pub type PrincipalRecordId = BoundedString<256>;
+/// Stable identifier for a provider-owned classification scheme.
+pub type ClassificationSchemeId = BoundedString<256>;
+
+/// Credential-free reference to an authority-owned principal/key binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrincipalBindingReference {
+    /// Provider-owned principal record identifier.
+    pub principal_record_id: PrincipalRecordId,
+    /// Digest binding the record, tenant, subject, key, and live generations.
+    pub binding_digest: [u8; 32],
+}
+
+/// Fixed audience category attached to an authoritative resource projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassificationAudience {
+    /// Content is suitable for public disclosure.
+    Public,
+    /// Content is visible to the complete tenant community.
+    Community,
+    /// Content is visible to one channel audience.
+    Channel,
+    /// Content is visible to the exact direct-message participants.
+    Direct,
+    /// Content is visible to a fixed private group.
+    Group,
+    /// Content has an explicitly restricted audience.
+    Restricted,
+}
+
+/// Trusted classification and audience context for a protected resource.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassificationContext {
+    /// Classification scheme identifier.
+    pub scheme_id: ClassificationSchemeId,
+    /// Monotonic rank within the classification scheme.
+    pub rank: u16,
+    /// Sorted unique classification compartments.
+    pub compartments: BoundedVec<Classification, MAX_COMPARTMENTS>,
+    /// Fixed audience category.
+    pub audience: ClassificationAudience,
+}
+
+/// Authoritative resource facts returned with a successful policy decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorizedResourceProjection {
+    /// Digest of the complete provider-owned projection.
+    pub projection_digest: [u8; 32],
+    /// Trusted classification context used for content admission.
+    pub classification: ClassificationContext,
+}
 
 /// Rejects a value using a provider contract version this crate does not understand.
 pub fn validate_contract_version(version: u16) -> ProviderResult<()> {
@@ -119,6 +177,8 @@ pub struct PrincipalResolutionRequest {
     pub verified_pubkey: [u8; 32],
     /// Authentication mechanism already verified by Buzz.
     pub mechanism: AuthMechanism,
+    /// Verified authentication event identifier, when the mechanism uses one.
+    pub authentication_event_id: Option<[u8; 32]>,
     /// Scopes the stock Buzz authentication path would grant.
     pub upstream_scopes: BoundedVec<ScopeName, MAX_SCOPES>,
     /// Optional single-use or otherwise opaque enterprise assertion.
@@ -143,6 +203,8 @@ pub struct ResolvedPrincipal {
     pub actor_kind: ActorKind,
     /// Verified Nostr public key bound to the principal.
     pub verified_pubkey: [u8; 32],
+    /// Credential-free authority binding retained for fresh protected-operation checks.
+    pub authority_binding: Option<PrincipalBindingReference>,
     /// Effective scopes returned by the identity authority.
     pub scopes: BoundedVec<ScopeName, MAX_SCOPES>,
     /// Source session identifier, when one exists.
@@ -267,6 +329,8 @@ pub enum AuthorizationDecision {
         decision_id: DecisionId,
         /// Decision expiry in Unix milliseconds; `None` is stock behavior.
         valid_until_unix_ms: Option<i64>,
+        /// Authoritative resource projection, when the operation resolved one.
+        resource_projection: Option<AuthorizedResourceProjection>,
     },
     /// Reject the operation with a safe protocol-facing reason.
     Deny {
@@ -308,6 +372,10 @@ pub struct ContentAdmissionRequest {
     pub event: Arc<Event>,
     /// Digest used to correlate DLP and compliance evidence.
     pub event_digest: [u8; 32],
+    /// Authoritative classification returned by the preceding authorization decision.
+    pub classification: Option<ClassificationContext>,
+    /// Digest of the authoritative resource projection.
+    pub projection_digest: Option<[u8; 32]>,
     /// Server-owned classification context available before the decision.
     pub classifications: BoundedVec<Classification, MAX_CLASSIFICATIONS>,
 }
@@ -424,6 +492,8 @@ pub struct RevocationSelector {
     pub community_id: Uuid,
     /// Exact relay connection, when revoking one socket.
     pub connection_id: Option<Uuid>,
+    /// Provider subject identifier, when revoking every principal for one subject.
+    pub subject_id: Option<SubjectId>,
     /// Provider principal identifier, when revoking all of its sockets.
     pub principal_id: Option<PrincipalId>,
     /// Source session identifier, when revoking one login session.
@@ -436,6 +506,7 @@ impl RevocationSelector {
     /// Ensures the selector cannot accidentally target an entire community.
     pub fn validate(&self) -> ProviderResult<()> {
         if self.connection_id.is_some()
+            || self.subject_id.is_some()
             || self.principal_id.is_some()
             || self.session_id.is_some()
             || self.verified_pubkey.is_some()
@@ -493,16 +564,22 @@ pub enum DecisionEffect {
 pub struct ComplianceRecord {
     /// Server-derived request context.
     pub context: RequestContext,
-    /// Bound principal identifier.
-    pub principal_id: PrincipalId,
+    /// Bound principal and authority reference used for fresh evidence validation.
+    pub principal: ResolvedPrincipal,
     /// Protected operation.
     pub operation: Operation,
     /// Server-derived target resource.
     pub resource: ResourceDescriptor,
     /// Final local effect.
     pub effect: DecisionEffect,
-    /// Upstream policy or DLP decision identifier.
-    pub decision_id: DecisionId,
+    /// Authorization decision identifier, when authorization was reached.
+    pub authorization_decision_id: Option<DecisionId>,
+    /// Content-admission decision identifier, when content policy was reached.
+    pub content_decision_id: Option<DecisionId>,
+    /// Revocation decision identifier, when a generation check rejected first.
+    pub revocation_decision_id: Option<DecisionId>,
+    /// Agent-dispatch decision identifier, when governed dispatch was reached.
+    pub agent_decision_id: Option<DecisionId>,
     /// Optional persisted or rejected event identifier.
     pub event_id: Option<[u8; 32]>,
     /// Stable bounded local outcome code.

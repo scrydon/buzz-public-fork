@@ -3444,6 +3444,7 @@ mod tests {
             subject_id: buzz_provider::SubjectId::new(identifier).expect("subject id"),
             actor_kind: buzz_provider::ActorKind::Unclassified,
             verified_pubkey: pubkey.to_bytes(),
+            authority_binding: None,
             scopes: buzz_provider::BoundedVec::default(),
             session_id: None,
             session_generation: 0,

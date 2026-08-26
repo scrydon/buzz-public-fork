@@ -8,11 +8,12 @@ use buzz_core::tenant::TenantContext;
 use buzz_db::event_commit::{EventCommitFuture, EventCommitHook};
 use buzz_provider::{
     validate_tenant_binding, AuthMechanism, AuthorizationDecision, AuthorizationRequest,
-    BoundedVec, Classification, ComplianceRecord, ContentAdmissionDecision,
-    ContentAdmissionRequest, DecisionEffect, DecisionId, OpaqueAssertion, Operation, OutcomeCode,
-    PrincipalResolutionRequest, ProviderError, PublicMessage, RequestContext, ResolvedPrincipal,
-    ResourceDescriptor, ResourceId, ResourceKind, RevocationCheckRequest, RevocationDecision,
-    ScopeName, TenantHost, CONTRACT_VERSION, MAX_CLASSIFICATIONS, MAX_SCOPES,
+    AuthorizedResourceProjection, BoundedVec, Classification, ComplianceRecord,
+    ContentAdmissionDecision, ContentAdmissionRequest, DecisionEffect, DecisionId, OpaqueAssertion,
+    Operation, OutcomeCode, PrincipalResolutionRequest, ProviderError, PublicMessage,
+    RequestContext, ResolvedPrincipal, ResourceDescriptor, ResourceId, ResourceKind,
+    RevocationCheckRequest, RevocationDecision, ScopeName, TenantHost, CONTRACT_VERSION,
+    MAX_CLASSIFICATIONS, MAX_SCOPES,
 };
 use nostr::Event;
 use uuid::Uuid;
@@ -106,6 +107,8 @@ pub(crate) struct AllowedDecision {
     pub(crate) decision_id: DecisionId,
     /// Latest reusable decision time, when bounded-live caching is allowed.
     pub(crate) valid_until_unix_ms: Option<i64>,
+    /// Authoritative provider-owned resource context for downstream admission.
+    pub(crate) resource_projection: Option<AuthorizedResourceProjection>,
 }
 
 /// Successful content-admission evidence retained through persistence.
@@ -114,6 +117,41 @@ pub(crate) struct AdmittedContent {
     pub(crate) decision_id: DecisionId,
     /// Classifications attached without changing the signed event.
     pub(crate) classifications: BoundedVec<Classification, MAX_CLASSIFICATIONS>,
+}
+
+/// Typed decision linkage for one local provider outcome.
+#[derive(Default)]
+pub(crate) struct OutcomeDecisionRefs {
+    authorization: Option<DecisionId>,
+    content: Option<DecisionId>,
+    revocation: Option<DecisionId>,
+    agent: Option<DecisionId>,
+}
+
+impl OutcomeDecisionRefs {
+    pub(crate) fn authorization(decision_id: DecisionId) -> Self {
+        Self {
+            authorization: Some(decision_id),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn revocation(decision_id: DecisionId) -> Self {
+        Self {
+            revocation: Some(decision_id),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn with_content(mut self, decision_id: DecisionId) -> Self {
+        self.content = Some(decision_id);
+        self
+    }
+
+    pub(crate) fn with_agent(mut self, decision_id: DecisionId) -> Self {
+        self.agent = Some(decision_id);
+        self
+    }
 }
 
 /// Transaction-bound evidence for a provider-admitted event.
@@ -173,6 +211,14 @@ pub(crate) fn provider_event_commit_hook(
             event_id,
             authorization_decision_id: allowed.decision_id.clone(),
             content_admission_decision_id: admitted.decision_id.clone(),
+            classification: allowed
+                .resource_projection
+                .as_ref()
+                .map(|projection| projection.classification.clone()),
+            projection_digest: allowed
+                .resource_projection
+                .as_ref()
+                .map(|projection| projection.projection_digest),
             classifications: admitted.classifications.clone(),
         },
         correlation_id: context.correlation_id,
@@ -281,6 +327,7 @@ pub(crate) async fn resolve_ws_principal(
             AuthMethod::Nip42 => AuthMechanism::Nip42,
             AuthMethod::Nip98 => AuthMechanism::Nip98,
         },
+        authentication_event_id: Some(auth_event.id.to_bytes()),
         upstream_scopes: scopes,
         assertion: extract_assertion(auth_event)?,
     };
@@ -329,6 +376,7 @@ pub(crate) async fn resolve_principal_for_context(
         context: context.clone(),
         verified_pubkey: verified_pubkey.to_bytes(),
         mechanism,
+        authentication_event_id: auth_event.map(|event| event.id.to_bytes()),
         upstream_scopes: scope_names(scopes)?,
         assertion,
     };
@@ -363,10 +411,12 @@ pub(crate) async fn authorize(
         AuthorizationDecision::Allow {
             decision_id,
             valid_until_unix_ms,
+            resource_projection,
             ..
         } => Ok(AllowedDecision {
             decision_id,
             valid_until_unix_ms,
+            resource_projection,
         }),
         AuthorizationDecision::Deny {
             decision_id,
@@ -387,10 +437,19 @@ pub(crate) async fn admit_content(
     context: RequestContext,
     principal: ResolvedPrincipal,
     resource: ResourceDescriptor,
+    resource_projection: Option<AuthorizedResourceProjection>,
     event: Arc<Event>,
 ) -> Result<AdmittedContent, GateError> {
     validate_tenant_binding(&context, &principal, &resource)?;
     let event_digest = event.id.to_bytes();
+    let (classification, projection_digest) = resource_projection
+        .map(|projection| {
+            (
+                Some(projection.classification),
+                Some(projection.projection_digest),
+            )
+        })
+        .unwrap_or((None, None));
     let decision = state
         .providers
         .content_admission
@@ -400,6 +459,8 @@ pub(crate) async fn admit_content(
             resource,
             event,
             event_digest,
+            classification,
+            projection_digest,
             classifications: BoundedVec::default(),
         })
         .await?;
@@ -495,11 +556,11 @@ pub(crate) async fn gate_operation(
             let _ = record_outcome(
                 state,
                 context,
-                principal.principal_id.clone(),
+                principal.clone(),
                 operation,
                 resource,
                 DecisionEffect::Rejected,
-                decision_id.clone(),
+                OutcomeDecisionRefs::revocation(decision_id.clone()),
                 metadata_digest,
                 code.as_str(),
             )
@@ -530,11 +591,11 @@ pub(crate) async fn gate_operation(
                 let _ = record_outcome(
                     state,
                     context,
-                    principal.principal_id.clone(),
+                    principal.clone(),
                     operation,
                     resource,
                     DecisionEffect::Rejected,
-                    decision_id.clone(),
+                    OutcomeDecisionRefs::authorization(decision_id.clone()),
                     metadata_digest,
                     code.as_str(),
                 )
@@ -547,11 +608,11 @@ pub(crate) async fn gate_operation(
     record_outcome(
         state,
         context,
-        principal.principal_id.clone(),
+        principal.clone(),
         operation,
         resource,
         DecisionEffect::Accepted,
-        allowed.decision_id.clone(),
+        OutcomeDecisionRefs::authorization(allowed.decision_id.clone()),
         metadata_digest,
         accepted_outcome,
     )
@@ -655,11 +716,11 @@ pub(crate) async fn gate_event_write(
             let _ = record_outcome(
                 state,
                 context,
-                principal.principal_id.clone(),
+                principal.clone(),
                 Operation::EventWrite,
                 resource,
                 DecisionEffect::Rejected,
-                decision_id.clone(),
+                OutcomeDecisionRefs::revocation(decision_id.clone()),
                 Some(event_id),
                 code.as_str(),
             )
@@ -687,11 +748,11 @@ pub(crate) async fn gate_event_write(
                 let _ = record_outcome(
                     state,
                     context,
-                    principal.principal_id.clone(),
+                    principal.clone(),
                     Operation::EventWrite,
                     resource,
                     DecisionEffect::Rejected,
-                    decision_id.clone(),
+                    OutcomeDecisionRefs::authorization(decision_id.clone()),
                     Some(event_id),
                     code.as_str(),
                 )
@@ -703,11 +764,11 @@ pub(crate) async fn gate_event_write(
     record_outcome(
         state,
         context.clone(),
-        principal.principal_id.clone(),
+        principal.clone(),
         Operation::EventWrite,
         resource.clone(),
         DecisionEffect::Accepted,
-        allowed.decision_id.clone(),
+        OutcomeDecisionRefs::authorization(allowed.decision_id.clone()),
         Some(event_id),
         "policy_allowed",
     )
@@ -718,6 +779,7 @@ pub(crate) async fn gate_event_write(
         context.clone(),
         principal.clone(),
         resource.clone(),
+        allowed.resource_projection.clone(),
         event,
     )
     .await
@@ -734,11 +796,12 @@ pub(crate) async fn gate_event_write(
                 let _ = record_outcome(
                     state,
                     context,
-                    principal.principal_id.clone(),
+                    principal.clone(),
                     Operation::EventWrite,
                     resource,
                     DecisionEffect::Rejected,
-                    decision_id.clone(),
+                    OutcomeDecisionRefs::authorization(allowed.decision_id.clone())
+                        .with_content(decision_id.clone()),
                     Some(event_id),
                     code.as_str(),
                 )
@@ -750,11 +813,12 @@ pub(crate) async fn gate_event_write(
     record_outcome(
         state,
         context,
-        principal.principal_id.clone(),
+        principal.clone(),
         Operation::EventWrite,
         resource,
         DecisionEffect::Accepted,
-        admitted.decision_id.clone(),
+        OutcomeDecisionRefs::authorization(allowed.decision_id.clone())
+            .with_content(admitted.decision_id.clone()),
         Some(event_id),
         "content_admitted",
     )
@@ -767,11 +831,11 @@ pub(crate) async fn gate_event_write(
 pub(crate) async fn record_outcome(
     state: &AppState,
     context: RequestContext,
-    principal_id: buzz_provider::PrincipalId,
+    principal: ResolvedPrincipal,
     operation: Operation,
     resource: ResourceDescriptor,
     effect: DecisionEffect,
-    decision_id: DecisionId,
+    decisions: OutcomeDecisionRefs,
     event_id: Option<[u8; 32]>,
     outcome_code: &str,
 ) -> Result<(), GateError> {
@@ -781,11 +845,14 @@ pub(crate) async fn record_outcome(
         .compliance
         .record(&ComplianceRecord {
             context,
-            principal_id,
+            principal,
             operation,
             resource,
             effect,
-            decision_id,
+            authorization_decision_id: decisions.authorization,
+            content_decision_id: decisions.content,
+            revocation_decision_id: decisions.revocation,
+            agent_decision_id: decisions.agent,
             event_id,
             outcome_code,
         })
@@ -996,6 +1063,7 @@ mod tests {
                     version: CONTRACT_VERSION,
                     decision_id: DecisionId::new("test-allow").expect("decision id"),
                     valid_until_unix_ms: None,
+                    resource_projection: None,
                 })
             }
         }
@@ -1083,6 +1151,7 @@ mod tests {
             subject_id: buzz_provider::SubjectId::new("subject:test").expect("subject id"),
             actor_kind: buzz_provider::ActorKind::Human,
             verified_pubkey: [7u8; 32],
+            authority_binding: None,
             scopes: BoundedVec::default(),
             session_id: None,
             session_generation: 1,
@@ -1139,6 +1208,7 @@ mod tests {
         let allowed = AllowedDecision {
             decision_id: DecisionId::new("authorization:test").expect("decision id"),
             valid_until_unix_ms: None,
+            resource_projection: None,
         };
         let admitted = AdmittedContent {
             decision_id: DecisionId::new("admission:test").expect("decision id"),

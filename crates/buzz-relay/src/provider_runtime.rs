@@ -7,8 +7,8 @@ use tracing::{info, warn};
 
 use buzz_db::event_commit::EventCommitFuture;
 use buzz_provider::{
-    BoundedVec, Classification, DecisionId, RequestContext, ResolvedPrincipal, ResourceDescriptor,
-    MAX_CLASSIFICATIONS,
+    BoundedVec, Classification, ClassificationContext, DecisionId, RequestContext,
+    ResolvedPrincipal, ResourceDescriptor, MAX_CLASSIFICATIONS,
 };
 
 use crate::state::AppState;
@@ -33,6 +33,10 @@ pub struct AcceptedEventEvidence {
     pub authorization_decision_id: DecisionId,
     /// Content-admission provider decision identifier.
     pub content_admission_decision_id: DecisionId,
+    /// Authoritative classification used by pre-persistence admission.
+    pub classification: Option<ClassificationContext>,
+    /// Digest of the authoritative resource projection.
+    pub projection_digest: Option<[u8; 32]>,
     /// Classification labels returned by content admission.
     pub classifications: BoundedVec<Classification, MAX_CLASSIFICATIONS>,
 }

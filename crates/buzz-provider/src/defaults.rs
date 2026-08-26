@@ -60,6 +60,7 @@ impl PrincipalResolver for DefaultPrincipalResolver {
             subject_id,
             actor_kind: ActorKind::Unclassified,
             verified_pubkey: request.verified_pubkey,
+            authority_binding: None,
             scopes: request.upstream_scopes.clone(),
             session_id: None,
             session_generation: 0,
@@ -85,6 +86,7 @@ impl AuthorizationProvider for DefaultAuthorizationProvider {
             version: CONTRACT_VERSION,
             decision_id: bounded_static::<256>(DEFAULT_ALLOW_DECISION)?,
             valid_until_unix_ms: None,
+            resource_projection: None,
         })
     }
 }
@@ -138,7 +140,14 @@ pub struct DefaultComplianceRecorder;
 impl ComplianceRecorder for DefaultComplianceRecorder {
     async fn record(&self, record: &ComplianceRecord) -> ProviderResult<()> {
         record.context.validate_version()?;
-        if record.resource.community_id != record.context.community_id {
+        if validate_tenant_binding(&record.context, &record.principal, &record.resource).is_err() {
+            return Err(ProviderError::InvalidResponse);
+        }
+        if record.authorization_decision_id.is_none()
+            && record.content_decision_id.is_none()
+            && record.revocation_decision_id.is_none()
+            && record.agent_decision_id.is_none()
+        {
             return Err(ProviderError::InvalidResponse);
         }
         Ok(())

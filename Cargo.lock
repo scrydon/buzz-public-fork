@@ -1214,6 +1214,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "buzz-provider-scrydon"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "buzz-provider",
+ "futures-util",
+ "hex",
+ "nostr 0.44.7",
+ "reqwest 0.13.4",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "buzz-pubsub"
 version = "0.1.0"
 dependencies = [
@@ -1285,6 +1306,7 @@ dependencies = [
  "buzz-deletion",
  "buzz-media",
  "buzz-provider",
+ "buzz-provider-scrydon",
  "buzz-pubsub",
  "buzz-relay-mesh",
  "buzz-sdk",
