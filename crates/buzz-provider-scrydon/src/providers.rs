@@ -362,12 +362,22 @@ impl ContentAdmissionProvider for ScrydonProvider {
         if request.event.id.to_bytes() != request.event_digest {
             return Err(ProviderError::InvalidResponse);
         }
+        let authorization_decision_id = request
+            .authorization_decision_id
+            .as_ref()
+            .ok_or(ProviderError::InvalidResponse)?
+            .as_str()
+            .to_owned();
+        if request.context.observed_at_unix_ms < 0 {
+            return Err(ProviderError::InvalidResponse);
+        }
         let classification = request
             .classification
             .as_ref()
             .ok_or(ProviderError::InvalidResponse)?;
-        request
+        let authorization_projection_sha256 = request
             .projection_digest
+            .map(hex::encode)
             .ok_or(ProviderError::InvalidResponse)?;
         let context = self.contexts.protected(
             &request.context,
@@ -392,6 +402,13 @@ impl ContentAdmissionProvider for ScrydonProvider {
         }
         let input = ContentAdmissionInput {
             author_principal_id: request.principal.principal_id.as_str().to_owned(),
+            authorization_decision_id,
+            authorization_projection_sha256,
+            agent_decision_id: request
+                .source_agent_decision_id
+                .as_ref()
+                .map(|decision_id| decision_id.as_str().to_owned()),
+            observed_at_unix_ms: request.context.observed_at_unix_ms,
             event: serde_json::to_value(request.event.as_ref())
                 .map_err(|_| ProviderError::Internal)?,
             event_sha256: hex::encode(request.event_digest),

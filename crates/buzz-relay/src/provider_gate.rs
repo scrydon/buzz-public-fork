@@ -38,6 +38,12 @@ pub(crate) struct ProviderEventDecisionEvidence<'a> {
     pub(crate) source_agent: Option<AgentSourceEvidence>,
 }
 
+/// Preceding governed decisions bound into one content-admission request.
+pub(crate) struct ContentAdmissionLineage<'a> {
+    authorization: &'a DecisionId,
+    source_agent: Option<&'a DecisionId>,
+}
+
 /// Sanitized failure at a relay/provider enforcement point.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GateError {
@@ -468,6 +474,7 @@ pub(crate) async fn admit_content(
     context: RequestContext,
     principal: ResolvedPrincipal,
     resource: ResourceDescriptor,
+    lineage: ContentAdmissionLineage<'_>,
     resource_projection: Option<AuthorizedResourceProjection>,
     event: Arc<Event>,
 ) -> Result<AdmittedContent, GateError> {
@@ -490,6 +497,8 @@ pub(crate) async fn admit_content(
             resource,
             event,
             event_digest,
+            authorization_decision_id: Some(lineage.authorization.clone()),
+            source_agent_decision_id: lineage.source_agent.cloned(),
             classification,
             projection_digest,
             classifications: BoundedVec::default(),
@@ -814,6 +823,10 @@ pub(crate) async fn gate_event_write(
         context.clone(),
         principal.clone(),
         resource.clone(),
+        ContentAdmissionLineage {
+            authorization: &allowed.decision_id,
+            source_agent: source_agent_decision_id,
+        },
         allowed.resource_projection.clone(),
         event,
     )
@@ -1111,8 +1124,11 @@ mod tests {
         }
     }
 
+    type AdmissionLineageCapture = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+
     struct TrackingAdmission {
         calls: Arc<AtomicUsize>,
+        lineage: Option<AdmissionLineageCapture>,
     }
 
     #[async_trait]
@@ -1122,6 +1138,18 @@ mod tests {
             request: &ContentAdmissionRequest,
         ) -> ProviderResult<ContentAdmissionDecision> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(lineage) = &self.lineage {
+                lineage.lock().expect("admission lineage lock").push((
+                    request
+                        .authorization_decision_id
+                        .as_ref()
+                        .map(|decision| decision.as_str().to_owned()),
+                    request
+                        .source_agent_decision_id
+                        .as_ref()
+                        .map(|decision| decision.as_str().to_owned()),
+                ));
+            }
             Ok(ContentAdmissionDecision::Admit {
                 version: CONTRACT_VERSION,
                 decision_id: DecisionId::new("test-admit").expect("decision id"),
@@ -1238,6 +1266,7 @@ mod tests {
             }),
             Arc::new(TrackingAdmission {
                 calls: Arc::new(AtomicUsize::new(0)),
+                lineage: None,
             }),
         );
         let stock_state = test_state(providers).await;
@@ -1325,6 +1354,7 @@ mod tests {
             }),
             Arc::new(TrackingAdmission {
                 calls: Arc::clone(&admission_calls),
+                lineage: None,
             }),
         ))
         .await;
@@ -1351,6 +1381,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn content_admission_retains_authorization_and_agent_lineage() {
+        let lineage = Arc::new(Mutex::new(Vec::new()));
+        let state = test_state(providers_with(
+            Arc::new(TrackingAuthorization {
+                deny: false,
+                calls: Arc::new(Mutex::new(Vec::new())),
+            }),
+            Arc::new(TrackingAdmission {
+                calls: Arc::new(AtomicUsize::new(0)),
+                lineage: Some(Arc::clone(&lineage)),
+            }),
+        ))
+        .await;
+        let principal = test_principal();
+        let event = Arc::new(
+            EventBuilder::new(Kind::TextNote, "agent output")
+                .sign_with_keys(&Keys::generate())
+                .expect("sign event"),
+        );
+        let context = principal_context(&principal, correlation_from_event(&event), None);
+        let resource = event_resource(&context, &event, None).expect("event resource");
+        let agent_decision = DecisionId::new("agent-output:test").expect("agent decision");
+
+        gate_event_write(
+            &state,
+            context,
+            principal,
+            resource,
+            event,
+            Some(&agent_decision),
+        )
+        .await
+        .expect("event admitted");
+
+        assert_eq!(
+            lineage.lock().expect("admission lineage lock").as_slice(),
+            &[(
+                Some("test-allow".to_owned()),
+                Some("agent-output:test".to_owned())
+            )]
+        );
+    }
+
+    #[tokio::test]
     async fn expired_principal_is_rejected_before_policy_or_content_admission() {
         let authorization_calls = Arc::new(Mutex::new(Vec::new()));
         let admission_calls = Arc::new(AtomicUsize::new(0));
@@ -1361,6 +1435,7 @@ mod tests {
             }),
             Arc::new(TrackingAdmission {
                 calls: Arc::clone(&admission_calls),
+                lineage: None,
             }),
         ))
         .await;
@@ -1448,6 +1523,7 @@ mod tests {
             }),
             Arc::new(TrackingAdmission {
                 calls: Arc::new(AtomicUsize::new(0)),
+                lineage: None,
             }),
         ))
         .await;

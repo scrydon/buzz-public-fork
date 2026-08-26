@@ -230,6 +230,7 @@ async fn fixture() -> (buzz_provider::ProviderSet, MockState, RequestContext) {
 #[tokio::test]
 async fn invokes_the_exact_scrydon_contract_without_leaking_the_assertion() {
     let (providers, state, context) = fixture().await;
+    let observed_at_unix_ms = context.observed_at_unix_ms;
     let verified_pubkey = [7; 32];
     let principal = providers
         .principal_resolver
@@ -283,6 +284,8 @@ async fn invokes_the_exact_scrydon_contract_without_leaking_the_assertion() {
             resource: resource.clone(),
             event: Arc::clone(&event),
             event_digest: event.id.to_bytes(),
+            authorization_decision_id: Some(authorization_decision_id.clone()),
+            source_agent_decision_id: None,
             classification: Some(projection.classification.clone()),
             projection_digest: Some(projection.projection_digest),
             classifications: BoundedVec::default(),
@@ -361,6 +364,19 @@ async fn invokes_the_exact_scrydon_contract_without_leaking_the_assertion() {
         captures[2].body["input"]["classification"]["audience"],
         "channel"
     );
+    assert_eq!(
+        captures[2].body["input"]["authorizationDecisionId"],
+        "01981274-2f80-7c9e-889d-e78bb10c8fbc"
+    );
+    assert_eq!(
+        captures[2].body["input"]["authorizationProjectionSha256"],
+        "d".repeat(64)
+    );
+    assert_eq!(
+        captures[2].body["input"]["observedAtUnixMs"],
+        observed_at_unix_ms
+    );
+    assert!(captures[2].body["input"].get("agentDecisionId").is_none());
     assert_eq!(
         captures[4].body["input"]["outcomeId"],
         outcome_id.to_string()

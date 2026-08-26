@@ -376,6 +376,10 @@ pub struct ContentAdmissionRequest {
     pub event: Arc<Event>,
     /// Digest used to correlate DLP and compliance evidence.
     pub event_digest: [u8; 32],
+    /// Preceding relay authorization decision, when the caller retains it.
+    pub authorization_decision_id: Option<DecisionId>,
+    /// Upstream agent output decision, for governed managed-agent events.
+    pub source_agent_decision_id: Option<DecisionId>,
     /// Authoritative classification returned by the preceding authorization decision.
     pub classification: Option<ClassificationContext>,
     /// Digest of the authoritative resource projection.

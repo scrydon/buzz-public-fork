@@ -271,6 +271,11 @@ pub(crate) struct ClassificationRef {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ContentAdmissionInput {
     pub author_principal_id: String,
+    pub authorization_decision_id: String,
+    pub authorization_projection_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_decision_id: Option<String>,
+    pub observed_at_unix_ms: i64,
     pub event: serde_json::Value,
     pub event_sha256: String,
     pub surface: &'static str,
