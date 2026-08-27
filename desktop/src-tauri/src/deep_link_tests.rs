@@ -3,8 +3,9 @@ use url::Url;
 use super::{
     parse_add_community_deep_link, parse_channel_deep_link, parse_entity_deep_link,
     parse_join_deep_link, parse_message_deep_link, parse_nostr_bind_deep_link,
-    PendingCommunityDeepLink, PendingCommunityDeepLinks, PendingEntityDeepLinks,
-    PendingNavigationDeepLink, PendingNavigationDeepLinks, ENTITY_LINK_TABS,
+    parse_scrydon_auth_deep_link, PendingCommunityDeepLink, PendingCommunityDeepLinks,
+    PendingEntityDeepLinks, PendingNavigationDeepLink, PendingNavigationDeepLinks,
+    PendingScrydonAuthDeepLink, PendingScrydonAuthDeepLinks, ENTITY_LINK_TABS,
 };
 
 fn entity_link_golden() -> serde_json::Value {
@@ -109,6 +110,64 @@ fn pending_navigation(
         message_id: message_id.map(str::to_owned),
         thread_root_id: thread_root_id.map(str::to_owned),
     }
+}
+
+fn pending_scrydon_auth(id: &str, code: &str, state: &str) -> PendingScrydonAuthDeepLink {
+    PendingScrydonAuthDeepLink {
+        id: id.to_owned(),
+        code: code.to_owned(),
+        state: state.to_owned(),
+    }
+}
+
+#[test]
+fn parse_scrydon_auth_accepts_only_the_canonical_callback() {
+    let code = "B".repeat(43);
+    let state = "A".repeat(43);
+    let raw = format!("buzz://scrydon-auth?code={code}&state={state}");
+    let parsed = parse_scrydon_auth_deep_link(&Url::parse(&raw).unwrap()).unwrap();
+    assert_eq!(parsed.code, code);
+    assert_eq!(parsed.state, state);
+
+    for invalid in [
+        "buzz://scrydon-auth".to_owned(),
+        format!("buzz://scrydon-auth?code=short&state={state}"),
+        format!("buzz://scrydon-auth?code={code}&state={state}&next=https://attacker.test"),
+        format!("buzz://scrydon-auth?code={code}&code={code}&state={state}"),
+        format!("buzz://scrydon-auth/path?code={code}&state={state}"),
+        format!("buzz://scrydon-auth?code={code}&state={state}#fragment"),
+    ] {
+        assert!(
+            parse_scrydon_auth_deep_link(&Url::parse(&invalid).unwrap()).is_none(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn pending_scrydon_auth_links_are_bounded_deduplicated_and_acknowledged() {
+    let queue = PendingScrydonAuthDeepLinks::default();
+    queue.enqueue(pending_scrydon_auth(
+        "first",
+        &"A".repeat(43),
+        &"B".repeat(43),
+    ));
+    queue.enqueue(pending_scrydon_auth(
+        "duplicate",
+        &"A".repeat(43),
+        &"B".repeat(43),
+    ));
+    for index in 0..9 {
+        queue.enqueue(pending_scrydon_auth(
+            &format!("item-{index}"),
+            &format!("{:0>43}", index),
+            &"C".repeat(43),
+        ));
+    }
+    assert_eq!(queue.lock().len(), 8);
+    let first = queue.first().unwrap();
+    assert!(queue.acknowledge(&first.id));
+    assert_eq!(queue.lock().len(), 7);
 }
 
 #[test]

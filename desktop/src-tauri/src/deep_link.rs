@@ -137,6 +137,55 @@ pub(crate) struct PendingEntityDeepLink {
 #[derive(Default)]
 pub(crate) struct PendingEntityDeepLinks(Mutex<VecDeque<PendingEntityDeepLink>>);
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingScrydonAuthDeepLink {
+    id: String,
+    code: String,
+    state: String,
+}
+
+#[derive(Default)]
+pub(crate) struct PendingScrydonAuthDeepLinks(Mutex<VecDeque<PendingScrydonAuthDeepLink>>);
+
+impl PendingScrydonAuthDeepLinks {
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<PendingScrydonAuthDeepLink>> {
+        self.0.lock().unwrap_or_else(|poisoned| {
+            eprintln!("buzz-desktop: recovering poisoned pending Scrydon auth deep-link queue");
+            poisoned.into_inner()
+        })
+    }
+
+    fn enqueue(&self, pending: PendingScrydonAuthDeepLink) {
+        const MAX_PENDING_AUTH_LINKS: usize = 8;
+        let mut queue = self.lock();
+        if queue
+            .iter()
+            .any(|item| item.code == pending.code && item.state == pending.state)
+        {
+            return;
+        }
+        while queue.len() >= MAX_PENDING_AUTH_LINKS {
+            queue.pop_front();
+        }
+        queue.push_back(pending);
+    }
+
+    fn first(&self) -> Option<PendingScrydonAuthDeepLink> {
+        self.lock().front().cloned()
+    }
+
+    fn acknowledge(&self, id: &str) -> bool {
+        let mut queue = self.lock();
+        if queue.front().is_some_and(|item| item.id == id) {
+            queue.pop_front();
+            true
+        } else {
+            false
+        }
+    }
+}
+
 impl PendingEntityDeepLinks {
     fn enqueue(&self, href: String) -> PendingEntityDeepLink {
         let mut queue = self.0.lock().expect("pending deep-link queue poisoned");
@@ -200,6 +249,21 @@ pub(crate) fn acknowledge_pending_entity_deep_link(
     pending.acknowledge(&id)
 }
 
+#[tauri::command]
+pub(crate) fn take_pending_scrydon_auth_deep_link(
+    pending: State<'_, PendingScrydonAuthDeepLinks>,
+) -> Option<PendingScrydonAuthDeepLink> {
+    pending.first()
+}
+
+#[tauri::command]
+pub(crate) fn acknowledge_pending_scrydon_auth_deep_link(
+    id: String,
+    pending: State<'_, PendingScrydonAuthDeepLinks>,
+) -> bool {
+    pending.acknowledge(&id)
+}
+
 fn queue_community_deep_link(
     app: &tauri::AppHandle,
     kind: &str,
@@ -235,6 +299,21 @@ fn queue_navigation_deep_link(app: &tauri::AppHandle, kind: &str, payload: &serd
 
 fn queue_entity_deep_link(app: &tauri::AppHandle, href: String) -> PendingEntityDeepLink {
     app.state::<PendingEntityDeepLinks>().enqueue(href)
+}
+
+fn queue_scrydon_auth_deep_link(
+    app: &tauri::AppHandle,
+    code: String,
+    state: String,
+) -> PendingScrydonAuthDeepLink {
+    let pending = PendingScrydonAuthDeepLink {
+        id: uuid::Uuid::new_v4().to_string(),
+        code,
+        state,
+    };
+    app.state::<PendingScrydonAuthDeepLinks>()
+        .enqueue(pending.clone());
+    pending
 }
 
 fn activate_main_window(app: &tauri::AppHandle) {
@@ -586,6 +665,49 @@ fn parse_nostr_bind_deep_link(url: &Url) -> Result<NostrBindDeepLinkPayload, Str
     })
 }
 
+fn is_base64url_32(value: &str) -> bool {
+    value.len() == 43
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+/// Parse only the fixed PKCE callback shape issued by Scrydon. Unknown,
+/// duplicate, path, fragment, credential, and weak-token forms fail closed.
+fn parse_scrydon_auth_deep_link(url: &Url) -> Option<PendingScrydonAuthDeepLink> {
+    if url.scheme() != "buzz"
+        || url.host_str() != Some("scrydon-auth")
+        || !url.path().is_empty()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let (mut code, mut state) = (None, None);
+    for (key, value) in url.query_pairs() {
+        let target = match key.as_ref() {
+            "code" => &mut code,
+            "state" => &mut state,
+            _ => return None,
+        };
+        if target.is_some() {
+            return None;
+        }
+        *target = Some(value.into_owned());
+    }
+    let (code, state) = (code?, state?);
+    if !is_base64url_32(&code) || !is_base64url_32(&state) {
+        return None;
+    }
+    Some(PendingScrydonAuthDeepLink {
+        id: String::new(),
+        code,
+        state,
+    })
+}
+
 /// Handle an incoming `buzz://` deep link URL.
 ///
 /// Currently supports:
@@ -700,6 +822,15 @@ pub(crate) fn handle_deep_link_url(app: &tauri::AppHandle, url_str: &str) {
                 eprintln!("buzz-desktop: rejecting nostr-bind deep link: {error}: {url_str}");
             }
         },
+        Some("scrydon-auth") => {
+            let Some(payload) = parse_scrydon_auth_deep_link(&url) else {
+                eprintln!("buzz-desktop: rejecting malformed Scrydon auth deep link");
+                return;
+            };
+            activate_main_window(app);
+            let pending = queue_scrydon_auth_deep_link(app, payload.code, payload.state);
+            let _ = app.emit("deep-link-scrydon-auth", pending);
+        }
         Some(action) => {
             eprintln!("buzz-desktop: unknown deep link action: {action}");
         }

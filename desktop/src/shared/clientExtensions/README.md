@@ -42,13 +42,22 @@ the Tauri keyring and every other upstream provider unchanged.
 The Scrydon profile requires these non-secret build values:
 
 - `VITE_SCRYDON_API_URL` — credential-free HTTPS origin for API Platform.
+- `VITE_SCRYDON_SSO_URL` — credential-free Platform URL ending in `/buzz-native` for system-browser SSO.
 - `VITE_SCRYDON_COMMUNITY_ID` — the configured Scrydon collaboration UUID.
 - `VITE_SCRYDON_TENANT_HOST` — canonical relay tenant hostname.
 - `VITE_SCRYDON_RELAY_URL` — tenant-bound WSS URL used by the native relay client.
 - `VITE_SCRYDON_PRODUCT_NAME` — optional product label; defaults to `Scrydon`.
 
-The adapter sends the live webview session with `credentials: include`; it never
-receives, stores, imports, or exports a Nostr private key. A random, non-secret
-device reference is persisted in local storage and bound server-side to the
-Better Auth session, organization, tenant, and managed public key. Insecure HTTP
-and WS URLs are accepted only by Vite development builds.
+Browser builds send their live WebView session with `credentials: include`.
+Packaged desktop builds use the system browser for the same SSO/MFA flow, accept
+only the fixed `buzz://scrydon-auth` PKCE callback, and exchange its one-time code
+inside Rust. The resulting Better Auth session is held only in the OS keyring;
+renderer JavaScript receives neither the token nor a command that can read it.
+Native API calls are limited to the exact collaboration client paths and lose
+the stored session on a `401` response.
+
+The adapter never receives, stores, imports, or exports a Nostr private key. A
+random, non-secret device reference is persisted in local storage and bound
+server-side to the Better Auth session, organization, tenant, and managed public
+key. Insecure SSO/API HTTP and relay WS URLs are accepted only by development
+builds, with native HTTP further limited to loopback hosts.

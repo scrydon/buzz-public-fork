@@ -5,6 +5,7 @@ import {
   createScrydonClientProviderOverrides,
   scrydonClientProviderConfigFromEnvironment,
 } from "./scrydonProvider.ts";
+import { buildScrydonNativeAuthorizeUrl } from "./scrydonNativeSession.ts";
 import {
   CLIENT_CAPABILITY_IDS,
   CLIENT_CAPABILITY_MANIFEST_VERSION,
@@ -60,6 +61,7 @@ function config() {
   return scrydonClientProviderConfigFromEnvironment({
     VITE_BUZZ_PROVIDER_PROFILE: "scrydon",
     VITE_SCRYDON_API_URL: "https://platform.example.test",
+    VITE_SCRYDON_SSO_URL: "https://console.example.test/buzz-native",
     VITE_SCRYDON_COMMUNITY_ID: COMMUNITY_ID,
     VITE_SCRYDON_TENANT_HOST: "COLLABORATION.EXAMPLE.TEST",
     VITE_SCRYDON_RELAY_URL: "wss://collaboration.example.test",
@@ -101,6 +103,7 @@ test("compiled profile parsing preserves stock and rejects unsafe tenant URLs", 
       scrydonClientProviderConfigFromEnvironment({
         VITE_BUZZ_PROVIDER_PROFILE: "scrydon",
         VITE_SCRYDON_API_URL: "https://platform.example.test",
+        VITE_SCRYDON_SSO_URL: "https://console.example.test/buzz-native",
         VITE_SCRYDON_COMMUNITY_ID: COMMUNITY_ID,
         VITE_SCRYDON_TENANT_HOST: "collaboration.example.test",
         VITE_SCRYDON_RELAY_URL: "wss://other.example.test",
@@ -110,6 +113,7 @@ test("compiled profile parsing preserves stock and rejects unsafe tenant URLs", 
 
   assert.deepEqual(config(), {
     apiBaseUrl: "https://platform.example.test",
+    ssoAuthorizeUrl: "https://console.example.test/buzz-native",
     communityId: COMMUNITY_ID,
     navigationOrigins: [
       "https://agentic.example.test",
@@ -121,6 +125,94 @@ test("compiled profile parsing preserves stock and rejects unsafe tenant URLs", 
     productName: "Scrydon Collaboration",
     allowInsecureDevelopmentUrls: false,
   });
+});
+
+test("native transport coalesces system-browser sign-in and retries once", async () => {
+  let established = false;
+  let establishCalls = 0;
+  const posts = [];
+  const nativeSession = {
+    async establish(input) {
+      establishCalls += 1;
+      assert.equal(input.apiBaseUrl, "https://platform.example.test");
+      assert.equal(
+        input.authorizeUrl,
+        "https://console.example.test/buzz-native",
+      );
+      await Promise.resolve();
+      established = true;
+    },
+    async post(input) {
+      posts.push(input);
+      if (!established) {
+        return json(
+          {
+            error: {
+              code: "collaboration.native_session.required",
+              message: "A live Scrydon session is required.",
+              retryable: false,
+            },
+          },
+          401,
+        );
+      }
+      return json({
+        protocol: "scrydon-collaboration-client/v1",
+        identity: { pubkey: PUBKEY, displayName: "Ada" },
+        keyStatus: {
+          state: "ready",
+          signingMode: "remote",
+          rawKeyExportable: false,
+        },
+      });
+    },
+  };
+  const provider = createScrydonClientProviderOverrides(
+    config(),
+    productShell(),
+    {
+      nativeSession,
+      fetch: async () => {
+        throw new Error("WebView fetch must not carry the native session");
+      },
+      storage: storage(),
+      randomUuid: () => "01981274-2f80-7c9e-889d-e78bb10c8fb9",
+    },
+  );
+
+  const [identity, keyStatus] = await Promise.all([
+    provider.identity.getIdentity(),
+    provider.identity.getKeyStatus(),
+  ]);
+  assert.equal(identity.pubkey, PUBKEY);
+  assert.equal(keyStatus.state, "ready");
+  assert.equal(establishCalls, 1);
+  assert.equal(posts.length, 4);
+  assert.ok(posts.every(({ path }) => path.endsWith("/identity")));
+});
+
+test("native authorization URL carries only the PKCE challenge and device binding", () => {
+  const state = "A".repeat(43);
+  const challenge = "C".repeat(43);
+  const url = new URL(
+    buildScrydonNativeAuthorizeUrl(
+      "https://console.example.test/buzz-native",
+      {
+        communityId: COMMUNITY_ID,
+        tenantHost: "collaboration.example.test",
+        deviceRef: "desktop:01981274-2f80-7c9e-889d-e78bb10c8fb9",
+        deviceClass: "desktop",
+      },
+      state,
+      challenge,
+    ),
+  );
+  assert.equal(url.searchParams.get("state"), state);
+  assert.equal(url.searchParams.get("codeChallenge"), challenge);
+  assert.equal(url.searchParams.get("codeChallengeMethod"), "S256");
+  assert.equal(url.searchParams.has("codeVerifier"), false);
+  assert.equal(url.searchParams.has("session"), false);
+  assert.equal(url.searchParams.has("token"), false);
 });
 
 test("managed identity sends only session-bound device and unsigned event data", async () => {

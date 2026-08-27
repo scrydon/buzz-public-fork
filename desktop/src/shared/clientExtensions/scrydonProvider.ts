@@ -7,6 +7,10 @@ import type { ClientProviderOverrides } from "./registry";
 import { scrydonAgentProjectionExtension } from "./ScrydonAgentProjection";
 import { scrydonResourceReferenceExtension } from "./ScrydonResourceReference";
 import { createScrydonAgentActionProvider } from "./scrydonAgentActionProvider";
+import {
+  defaultScrydonNativeSessionPort,
+  type ScrydonNativeSessionPort,
+} from "./scrydonNativeSession";
 import { createScrydonResourceProvider } from "./scrydonResourceProvider";
 import type {
   ComponentExtensionRegistry,
@@ -78,6 +82,7 @@ const errorResponseSchema = z.strictObject({
 /** Build-time, non-secret configuration for Scrydon's managed Buzz identity. */
 export type ScrydonClientProviderConfig = {
   apiBaseUrl: string;
+  ssoAuthorizeUrl: string;
   communityId: string;
   navigationOrigins: readonly string[];
   resourceOrigin: string;
@@ -96,6 +101,7 @@ type ScrydonClientProviderDependencies = {
   storage: StoragePort;
   randomUuid: () => string;
   productShell: ProductShellProvider;
+  nativeSession?: ScrydonNativeSessionPort;
 };
 
 class ScrydonClientRequestError extends Error {
@@ -169,6 +175,37 @@ function normalizedHttpsOrigin(value: string, name: string): string {
     throw new Error(`${name} must be a credential-free HTTPS origin`);
   }
   return parsed.origin;
+}
+
+function normalizedSsoAuthorizeUrl(
+  value: string,
+  allowInsecure: boolean,
+): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error("VITE_SCRYDON_SSO_URL must be an absolute URL");
+  }
+  const developmentHttp =
+    allowInsecure &&
+    parsed.protocol === "http:" &&
+    (parsed.hostname === "localhost" ||
+      parsed.hostname === "127.0.0.1" ||
+      parsed.hostname === "[::1]");
+  if (
+    (parsed.protocol !== "https:" && !developmentHttp) ||
+    parsed.username ||
+    parsed.password ||
+    parsed.pathname !== "/buzz-native" ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    throw new Error(
+      "VITE_SCRYDON_SSO_URL must be a credential-free HTTPS /buzz-native URL",
+    );
+  }
+  return parsed.toString();
 }
 
 function defaultResourceOrigin(apiBaseUrl: string): string {
@@ -256,6 +293,10 @@ export function scrydonClientProviderConfigFromEnvironment(
     requiredEnvironmentString(environment, "VITE_SCRYDON_API_URL"),
     allowInsecureDevelopmentUrls,
   );
+  const ssoAuthorizeUrl = normalizedSsoAuthorizeUrl(
+    requiredEnvironmentString(environment, "VITE_SCRYDON_SSO_URL"),
+    allowInsecureDevelopmentUrls,
+  );
   const relayUrl = normalizedRelayUrl(
     requiredEnvironmentString(environment, "VITE_SCRYDON_RELAY_URL"),
     tenantHost,
@@ -281,6 +322,7 @@ export function scrydonClientProviderConfigFromEnvironment(
 
   return {
     apiBaseUrl,
+    ssoAuthorizeUrl,
     communityId,
     navigationOrigins,
     resourceOrigin,
@@ -302,6 +344,10 @@ function normalizedConfig(
   return {
     apiBaseUrl: normalizedApiBaseUrl(
       input.apiBaseUrl,
+      input.allowInsecureDevelopmentUrls,
+    ),
+    ssoAuthorizeUrl: normalizedSsoAuthorizeUrl(
+      input.ssoAuthorizeUrl,
       input.allowInsecureDevelopmentUrls,
     ),
     communityId: z.uuid().parse(input.communityId),
@@ -463,6 +509,8 @@ export function createScrydonClientProviderOverrides(
     storage: dependencyOverrides.storage ?? window.localStorage,
     randomUuid: dependencyOverrides.randomUuid ?? (() => crypto.randomUUID()),
     productShell: dependencyOverrides.productShell ?? productShell,
+    nativeSession:
+      dependencyOverrides.nativeSession ?? defaultScrydonNativeSessionPort(),
   };
   const device = resolveDevice(
     config,
@@ -470,6 +518,33 @@ export function createScrydonClientProviderOverrides(
     dependencies.randomUuid,
   );
   let expectedPublicKey: string | undefined;
+  let nativeSessionBootstrap: Promise<void> | undefined;
+  let lastNativeSessionFailureAt = 0;
+
+  async function ensureNativeSession(): Promise<void> {
+    if (!dependencies.nativeSession) {
+      throw new Error("Native Scrydon sign-in is unavailable");
+    }
+    if (Date.now() - lastNativeSessionFailureAt < 5_000) {
+      throw new Error("Native Scrydon sign-in is cooling down");
+    }
+    if (!nativeSessionBootstrap) {
+      nativeSessionBootstrap = dependencies.nativeSession
+        .establish({
+          apiBaseUrl: config.apiBaseUrl,
+          authorizeUrl: config.ssoAuthorizeUrl,
+          device,
+        })
+        .catch((error) => {
+          lastNativeSessionFailureAt = Date.now();
+          throw error;
+        })
+        .finally(() => {
+          nativeSessionBootstrap = undefined;
+        });
+    }
+    await nativeSessionBootstrap;
+  }
 
   async function post(
     path: string,
@@ -480,30 +555,40 @@ export function createScrydonClientProviderOverrides(
         | "collaboration.resource"
         | "collaboration.signing";
       resetIdentityOnConflict?: boolean;
+      retryNativeSession?: boolean;
       signal?: AbortSignal;
     } = {},
   ): Promise<unknown> {
     const errorPrefix = options.errorPrefix ?? "collaboration.signing";
     let response: Response;
     try {
-      response = await dependencies.fetch(new URL(path, config.apiBaseUrl), {
-        method: "POST",
-        headers: {
-          accept: "application/json",
-          "content-type": "application/json",
-        },
-        body: JSON.stringify(body),
-        cache: "no-store",
-        credentials: "include",
-        redirect: "error",
-        referrerPolicy: "no-referrer",
-        signal: options.signal
-          ? AbortSignal.any([
-              options.signal,
-              AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-            ])
-          : AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      });
+      const signal = options.signal
+        ? AbortSignal.any([
+            options.signal,
+            AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+          ])
+        : AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+      response = dependencies.nativeSession
+        ? await dependencies.nativeSession.post({
+            apiBaseUrl: config.apiBaseUrl,
+            path,
+            device,
+            body,
+            signal,
+          })
+        : await dependencies.fetch(new URL(path, config.apiBaseUrl), {
+            method: "POST",
+            headers: {
+              accept: "application/json",
+              "content-type": "application/json",
+            },
+            body: JSON.stringify(body),
+            cache: "no-store",
+            credentials: "include",
+            redirect: "error",
+            referrerPolicy: "no-referrer",
+            signal,
+          });
     } catch {
       throw new ScrydonClientRequestError(
         503,
@@ -523,6 +608,23 @@ export function createScrydonClientProviderOverrides(
         "Scrydon collaboration returned an invalid response.",
         true,
       );
+    }
+    if (
+      response.status === 401 &&
+      dependencies.nativeSession &&
+      options.retryNativeSession !== false
+    ) {
+      try {
+        await ensureNativeSession();
+      } catch {
+        throw new ScrydonClientRequestError(
+          401,
+          "collaboration.native_session.incomplete",
+          "Scrydon sign-in was not completed.",
+          false,
+        );
+      }
+      return post(path, body, { ...options, retryNativeSession: false });
     }
     if (!response.ok) {
       if (
