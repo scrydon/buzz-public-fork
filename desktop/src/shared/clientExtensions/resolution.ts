@@ -59,7 +59,13 @@ export function renderExtendedEvent(
   channelId?: string | null,
 ): ReactNode {
   const extension = resolveEventExtension(event);
+  const agentActions = getClientProviders().agentActions;
   return extension
-    ? createElement(extension, { channelId, event, fallback })
+    ? createElement(extension, {
+        agentActions,
+        channelId,
+        event,
+        fallback,
+      })
     : fallback;
 }

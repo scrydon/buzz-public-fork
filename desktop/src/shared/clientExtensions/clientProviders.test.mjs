@@ -136,6 +136,7 @@ test("stock providers preserve Tauri identity, signing, relay, and shell behavio
       providers.productShell.capabilities.capabilities.rawKeyAccess,
       true,
     );
+    assert.equal(providers.agentActions.available, false);
     assert.deepEqual(await providers.references.search({}), []);
   } finally {
     globalThis.window = previousWindow;

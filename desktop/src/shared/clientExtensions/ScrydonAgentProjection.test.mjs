@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   parseScrydonAgentProjection,
   SCRYDON_AGENT_PROJECTION_EVENT_KIND,
+  scrydonAgentActionInput,
   scrydonAgentProjectionExtension,
 } from "./ScrydonAgentProjection.tsx";
 
@@ -135,4 +136,42 @@ test("registers kind 44210 as a native channel timeline extension", () => {
     ),
     true,
   );
+});
+
+test("builds actions from the exact immutable projection and channel binding", () => {
+  const waiting = parseScrydonAgentProjection(
+    event({
+      ...common("waiting_for_human"),
+      hitlRef: "hitl-1",
+      hitlProjectionSha256: "b".repeat(64),
+    }),
+  );
+  assert.ok(waiting);
+  assert.deepEqual(scrydonAgentActionInput(waiting, CHANNEL_ID, "approve"), {
+    action: "approve",
+    dispatchId: DISPATCH_ID,
+    channelId: CHANNEL_ID,
+    agentId: "agent-analyst",
+    agentRunRef: "run-1",
+    hitlRef: "hitl-1",
+    projectionSha256: "a".repeat(64),
+  });
+  assert.equal(
+    scrydonAgentActionInput(waiting, "not-a-channel-id", "approve"),
+    null,
+  );
+
+  const running = parseScrydonAgentProjection(
+    event({ ...common("running"), progressPercent: 40 }),
+  );
+  assert.ok(running);
+  assert.equal(scrydonAgentActionInput(running, CHANNEL_ID, "reject"), null);
+  assert.deepEqual(scrydonAgentActionInput(running, CHANNEL_ID, "cancel"), {
+    action: "cancel",
+    dispatchId: DISPATCH_ID,
+    channelId: CHANNEL_ID,
+    agentId: "agent-analyst",
+    agentRunRef: "run-1",
+    projectionSha256: "a".repeat(64),
+  });
 });

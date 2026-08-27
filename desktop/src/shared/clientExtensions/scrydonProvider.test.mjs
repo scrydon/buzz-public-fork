@@ -426,3 +426,100 @@ test("resource navigation rejects destinations outside the product allowlist", a
   );
   assert.equal(opened, false);
 });
+
+test("native agent actions carry only the exact projection binding and managed device", async () => {
+  const calls = [];
+  const ids = [
+    "01981274-2f80-7c9e-889d-e78bb10c8fb9",
+    "01981274-2f80-7c9e-889d-e78bb10c8fba",
+  ];
+  const overrides = createScrydonClientProviderOverrides(
+    config(),
+    productShell(),
+    {
+      fetch: async (url, init) => {
+        const body = JSON.parse(init.body);
+        calls.push({ url: String(url), init, body });
+        return json({
+          protocol: "scrydon-collaboration-client/v1",
+          result: {
+            status: "accepted",
+            action: body.input.action,
+            dispatchId: body.input.dispatchId,
+            outcome: "resuming",
+          },
+        });
+      },
+      storage: storage(),
+      randomUuid: () => ids.shift(),
+    },
+  );
+  const input = {
+    action: "approve",
+    dispatchId: "09ec1b2c-2f24-48f5-937c-a0d500101b71",
+    channelId: "a73cd40a-17cb-4da9-807d-78da3b91e93b",
+    agentId: "agent-analyst",
+    agentRunRef: "run-1",
+    hitlRef: "hitl-1",
+    projectionSha256: "a".repeat(64),
+  };
+
+  assert.equal(overrides.agentActions.available, true);
+  assert.deepEqual(await overrides.agentActions.execute(input), {
+    status: "accepted",
+    action: "approve",
+    dispatchId: input.dispatchId,
+    outcome: "resuming",
+  });
+  assert.equal(
+    calls[0].url,
+    "https://platform.example.test/api/collaboration/client/v1/agents/action",
+  );
+  assert.equal(calls[0].init.credentials, "include");
+  assert.deepEqual(calls[0].body, {
+    protocol: "scrydon-collaboration-client/v1",
+    device: {
+      communityId: COMMUNITY_ID,
+      tenantHost: "collaboration.example.test",
+      deviceRef: "desktop:01981274-2f80-7c9e-889d-e78bb10c8fb9",
+      deviceClass: "desktop",
+    },
+    idempotencyKey: "01981274-2f80-7c9e-889d-e78bb10c8fba",
+    input,
+  });
+  assert.equal(JSON.stringify(calls).includes("reason"), false);
+});
+
+test("native agent actions reject a mismatched server acknowledgement", async () => {
+  const overrides = createScrydonClientProviderOverrides(
+    config(),
+    productShell(),
+    {
+      fetch: async () =>
+        json({
+          protocol: "scrydon-collaboration-client/v1",
+          result: {
+            status: "accepted",
+            action: "reject",
+            dispatchId: "09ec1b2c-2f24-48f5-937c-a0d500101b71",
+            outcome: "rejected",
+          },
+        }),
+      storage: storage(),
+      randomUuid: () => "01981274-2f80-7c9e-889d-e78bb10c8fb9",
+    },
+  );
+
+  await assert.rejects(
+    overrides.agentActions.execute({
+      action: "approve",
+      dispatchId: "09ec1b2c-2f24-48f5-937c-a0d500101b71",
+      channelId: "a73cd40a-17cb-4da9-807d-78da3b91e93b",
+      agentId: "agent-analyst",
+      agentRunRef: "run-1",
+      hitlRef: "hitl-1",
+      projectionSha256: "a".repeat(64),
+    }),
+    /invalid agent action response/,
+  );
+});

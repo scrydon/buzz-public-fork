@@ -5,11 +5,26 @@ import {
   Loader2,
   UserRoundCheck,
 } from "lucide-react";
+import { useRef, useState } from "react";
 import { z } from "zod";
 
 import { Badge, type BadgeProps } from "@/shared/ui/badge";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/shared/ui/alert-dialog";
+import { Button } from "@/shared/ui/button";
 import { Progress } from "@/shared/ui/progress";
 import type {
+  AgentActionInput,
+  AgentActionProvider,
   ClientExtensionEvent,
   EventComponentExtension,
   EventExtensionRendererProps,
@@ -80,14 +95,18 @@ const projectionSchema = z.discriminatedUnion("state", [
 
 export type ScrydonAgentProjection = z.infer<typeof projectionSchema>;
 
+type ParsedProjectionEvent = {
+  channelId: string;
+  projection: ScrydonAgentProjection;
+};
+
 function tagOutcome(state: ScrydonAgentProjection["state"]): string {
   return state === "running" ? "progress" : state;
 }
 
-/** Strictly decode the bounded Scrydon projection carried by kind 44210. */
-export function parseScrydonAgentProjection(
+function parseProjectionEvent(
   event: ClientExtensionEvent,
-): ScrydonAgentProjection | null {
+): ParsedProjectionEvent | null {
   if (
     event.kind !== SCRYDON_AGENT_PROJECTION_EVENT_KIND ||
     event.body.length > MAX_PROJECTION_BODY_CHARS ||
@@ -126,7 +145,48 @@ export function parseScrydonAgentProjection(
     return null;
   }
 
-  return parsed.data;
+  return { channelId: channelTag[1], projection: parsed.data };
+}
+
+/** Strictly decode the bounded Scrydon projection carried by kind 44210. */
+export function parseScrydonAgentProjection(
+  event: ClientExtensionEvent,
+): ScrydonAgentProjection | null {
+  return parseProjectionEvent(event)?.projection ?? null;
+}
+
+/** Builds only actions valid for the displayed immutable projection. */
+export function scrydonAgentActionInput(
+  projection: ScrydonAgentProjection,
+  channelId: string,
+  action: AgentActionInput["action"],
+): AgentActionInput | null {
+  if (!z.uuid().safeParse(channelId).success) return null;
+  const binding = {
+    dispatchId: projection.dispatchId,
+    channelId,
+    agentId: projection.agentId,
+    agentRunRef: projection.agentRunRef,
+    projectionSha256: projection.projectionSha256,
+  };
+  if (action === "cancel") {
+    if (
+      projection.state !== "running" &&
+      projection.state !== "waiting_for_human"
+    ) {
+      return null;
+    }
+    return {
+      ...binding,
+      action,
+      ...(projection.state === "waiting_for_human"
+        ? { hitlRef: projection.hitlRef }
+        : {}),
+    };
+  }
+  return projection.state === "waiting_for_human"
+    ? { ...binding, action, hitlRef: projection.hitlRef }
+    : null;
 }
 
 type Presentation = {
@@ -171,12 +231,179 @@ function presentation(projection: ScrydonAgentProjection): Presentation {
   }
 }
 
+type ActionFeedback =
+  | { kind: "success"; message: string }
+  | { kind: "error"; message: string };
+
+function actionOutcomeMessage(
+  outcome: Awaited<ReturnType<AgentActionProvider["execute"]>>["outcome"],
+): string {
+  switch (outcome) {
+    case "submitted":
+      return "The action was submitted.";
+    case "awaiting_more_reviewers":
+      return "Your approval was recorded. Waiting for the remaining reviewers.";
+    case "resuming":
+      return "Approved. The managed agent is resuming.";
+    case "rejected":
+      return "Rejected. The managed agent will not continue past this gate.";
+    case "cancelled":
+      return "The managed agent run was cancelled.";
+    case "already_submitted":
+      return "You already submitted a decision for this approval gate.";
+  }
+}
+
+function ConfirmedActionButton({
+  description,
+  disabled,
+  label,
+  onConfirm,
+  title,
+}: {
+  description: string;
+  disabled: boolean;
+  label: string;
+  onConfirm: () => void;
+  title: string;
+}) {
+  return (
+    <AlertDialog>
+      <AlertDialogTrigger asChild>
+        <Button disabled={disabled} size="sm" type="button" variant="outline">
+          {label}
+        </Button>
+      </AlertDialogTrigger>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{title}</AlertDialogTitle>
+          <AlertDialogDescription>{description}</AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel asChild>
+            <Button type="button" variant="outline">
+              Go back
+            </Button>
+          </AlertDialogCancel>
+          <AlertDialogAction asChild>
+            <Button onClick={onConfirm} type="button" variant="destructive">
+              {label}
+            </Button>
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+function AgentActionControls({
+  channelId,
+  projection,
+  provider,
+}: {
+  channelId: string;
+  projection: ScrydonAgentProjection;
+  provider: AgentActionProvider;
+}) {
+  const submitting = useRef(false);
+  const [pendingAction, setPendingAction] = useState<
+    AgentActionInput["action"] | null
+  >(null);
+  const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
+  const settled = feedback?.kind === "success";
+
+  async function submit(action: AgentActionInput["action"]): Promise<void> {
+    const input = scrydonAgentActionInput(projection, channelId, action);
+    if (!input || submitting.current) return;
+    submitting.current = true;
+    setPendingAction(action);
+    setFeedback(null);
+    try {
+      const result = await provider.execute(input);
+      setFeedback({
+        kind: "success",
+        message: actionOutcomeMessage(result.outcome),
+      });
+    } catch (error) {
+      setFeedback({
+        kind: "error",
+        message:
+          error instanceof Error && error.message.trim()
+            ? error.message.trim().slice(0, 512)
+            : "The agent action could not be applied. Refresh and try again.",
+      });
+    } finally {
+      submitting.current = false;
+      setPendingAction(null);
+    }
+  }
+
+  const disabled = pendingAction !== null || settled;
+  return (
+    <div className="mt-3 border-t border-border/60 pt-3">
+      <div className="flex flex-wrap items-center gap-2">
+        {projection.state === "waiting_for_human" ? (
+          <>
+            <Button
+              disabled={disabled}
+              onClick={() => void submit("approve")}
+              size="sm"
+              type="button"
+            >
+              Approve
+            </Button>
+            <ConfirmedActionButton
+              description="This rejects the current approval gate and prevents the managed agent from continuing through it."
+              disabled={disabled}
+              label="Reject"
+              onConfirm={() => void submit("reject")}
+              title="Reject this agent decision?"
+            />
+          </>
+        ) : null}
+        <ConfirmedActionButton
+          description="This terminates the current managed-agent execution and revokes its remaining run authority."
+          disabled={disabled}
+          label="Cancel run"
+          onConfirm={() => void submit("cancel")}
+          title="Cancel this agent run?"
+        />
+        {pendingAction ? (
+          <span
+            aria-live="polite"
+            className="inline-flex items-center gap-1.5 text-xs text-muted-foreground"
+          >
+            <Loader2 aria-hidden className="h-3.5 w-3.5 animate-spin" />
+            Applying {pendingAction}…
+          </span>
+        ) : null}
+      </div>
+      {feedback ? (
+        <p
+          aria-live="polite"
+          className={
+            feedback.kind === "error"
+              ? "mt-2 text-xs text-destructive"
+              : "mt-2 text-xs text-muted-foreground"
+          }
+          role={feedback.kind === "error" ? "alert" : "status"}
+        >
+          {feedback.message}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 function ScrydonAgentProjectionCard({
+  agentActions,
+  channelId,
   event,
   fallback,
 }: EventExtensionRendererProps) {
-  const projection = parseScrydonAgentProjection(event);
-  if (!projection) return fallback;
+  const parsed = parseProjectionEvent(event);
+  if (!parsed) return fallback;
+  const { projection } = parsed;
 
   const state = presentation(projection);
   const Icon = state.icon;
@@ -214,6 +441,16 @@ function ScrydonAgentProjectionCard({
             {projection.progressPercent}%
           </span>
         </div>
+      ) : null}
+      {agentActions.available &&
+      channelId === parsed.channelId &&
+      (projection.state === "running" ||
+        projection.state === "waiting_for_human") ? (
+        <AgentActionControls
+          channelId={parsed.channelId}
+          projection={projection}
+          provider={agentActions}
+        />
       ) : null}
     </section>
   );

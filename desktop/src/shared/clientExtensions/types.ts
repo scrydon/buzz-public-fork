@@ -149,6 +149,48 @@ export interface ReferenceProvider {
   }): Promise<boolean>;
 }
 
+export type AgentActionBinding = {
+  dispatchId: string;
+  channelId: string;
+  agentId: string;
+  agentRunRef: string;
+  projectionSha256: string;
+};
+
+/** Exact immutable agent projection on which a native human action is taken. */
+export type AgentActionInput =
+  | (AgentActionBinding & {
+      action: "approve" | "reject";
+      hitlRef: string;
+    })
+  | (AgentActionBinding & {
+      action: "cancel";
+      hitlRef?: string;
+    });
+
+export type AgentActionResult = {
+  status: "accepted";
+  action: AgentActionInput["action"];
+  dispatchId: string;
+  outcome:
+    | "submitted"
+    | "awaiting_more_reviewers"
+    | "resuming"
+    | "rejected"
+    | "cancelled"
+    | "already_submitted";
+};
+
+/** Host-owned execution boundary for approve, reject, and cancel actions. */
+export interface AgentActionProvider {
+  readonly id: string;
+  readonly available: boolean;
+  execute(
+    input: AgentActionInput,
+    options?: { signal?: AbortSignal },
+  ): Promise<AgentActionResult>;
+}
+
 export type ClientExtensionEvent = {
   id: string;
   kind?: number;
@@ -159,6 +201,7 @@ export type ClientExtensionEvent = {
 };
 
 export type EventExtensionRendererProps = {
+  agentActions: AgentActionProvider;
   channelId?: string | null;
   event: ClientExtensionEvent;
   fallback: ReactNode;
@@ -216,6 +259,7 @@ export interface ProductShellProvider {
 }
 
 export type ClientProviders = {
+  agentActions: AgentActionProvider;
   identity: IdentityBridge;
   relay: RelayBridge;
   references: ReferenceProvider;

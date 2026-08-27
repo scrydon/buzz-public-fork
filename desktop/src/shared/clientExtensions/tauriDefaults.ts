@@ -7,6 +7,7 @@ import { createComponentExtensionRegistry } from "./componentRegistry";
 import {
   CLIENT_CAPABILITY_IDS,
   CLIENT_CAPABILITY_MANIFEST_VERSION,
+  type AgentActionProvider,
   type ClientCapabilityManifest,
   type ClientProviders,
   type IdentityBridge,
@@ -121,6 +122,16 @@ const emptyReferenceProvider: ReferenceProvider = {
   open: async () => false,
 };
 
+const emptyAgentActionProvider: AgentActionProvider = {
+  id: "buzz.agent-actions.none.v1",
+  available: false,
+  async execute() {
+    throw new Error(
+      "Native agent actions are not available in this Buzz profile",
+    );
+  },
+};
+
 function createStockCapabilities(): ClientCapabilityManifest {
   const capabilities = Object.fromEntries(
     CLIENT_CAPABILITY_IDS.map((id) => [id, true]),
@@ -131,6 +142,7 @@ function createStockCapabilities(): ClientCapabilityManifest {
 
 export function createTauriClientProviders(): ClientProviders {
   return {
+    agentActions: emptyAgentActionProvider,
     identity: tauriIdentityBridge,
     relay: tauriRelayBridge,
     references: emptyReferenceProvider,

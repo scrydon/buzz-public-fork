@@ -6,6 +6,7 @@ import { createComponentExtensionRegistry } from "./componentRegistry";
 import type { ClientProviderOverrides } from "./registry";
 import { scrydonAgentProjectionExtension } from "./ScrydonAgentProjection";
 import { scrydonResourceReferenceExtension } from "./ScrydonResourceReference";
+import { createScrydonAgentActionProvider } from "./scrydonAgentActionProvider";
 import { createScrydonResourceProvider } from "./scrydonResourceProvider";
 import type {
   ComponentExtensionRegistry,
@@ -474,7 +475,10 @@ export function createScrydonClientProviderOverrides(
     path: string,
     body: unknown,
     options: {
-      errorPrefix?: "collaboration.resource" | "collaboration.signing";
+      errorPrefix?:
+        | "collaboration.agent_action"
+        | "collaboration.resource"
+        | "collaboration.signing";
       resetIdentityOnConflict?: boolean;
       signal?: AbortSignal;
     } = {},
@@ -650,6 +654,16 @@ export function createScrydonClientProviderOverrides(
     dependencies.productShell,
     config.productName,
   );
+  const agentActions = createScrydonAgentActionProvider({
+    device,
+    randomUuid: dependencies.randomUuid,
+    post: (path, body, signal) =>
+      post(path, body, {
+        errorPrefix: "collaboration.agent_action",
+        resetIdentityOnConflict: false,
+        ...(signal ? { signal } : {}),
+      }),
+  });
   const references = createScrydonResourceProvider({
     device,
     navigationOrigins: config.navigationOrigins,
@@ -669,6 +683,7 @@ export function createScrydonClientProviderOverrides(
   dependencies.components.registerReference(scrydonResourceReferenceExtension);
 
   return {
+    agentActions,
     components: dependencies.components,
     identity,
     productShell: scrydonShell,

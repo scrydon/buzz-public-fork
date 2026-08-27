@@ -15,6 +15,7 @@ function assertProviderId(provider: { id: string }, name: string): void {
 }
 
 function validateProviders(providers: ClientProviders): void {
+  assertProviderId(providers.agentActions, "AgentActionProvider");
   assertProviderId(providers.identity, "IdentityBridge");
   assertProviderId(providers.relay, "RelayBridge");
   assertProviderId(providers.references, "ReferenceProvider");
