@@ -83,4 +83,104 @@ surface at template time regardless of which manifest helm renders first.
   {{- fail "S3/object-storage source missing: enable minio.enabled=true (quickstart in-cluster), set s3.endpoint + s3.bucket + credentials, or provide secrets.existingSecret with keys BUZZ_S3_ACCESS_KEY + BUZZ_S3_SECRET_KEY. By default the relay runs a startup S3 conformance probe and exits if storage is unreachable; disabling BUZZ_GIT_CONFORMANCE_PROBE also removes that startup storage check." -}}
 {{- end -}}
 
+{{/* A Helm migration hook can only consume a Secret that already exists before
+     install/upgrade. It also owns migration execution exclusively. */}}
+{{- if .Values.migrate.preUpgradeJob.enabled -}}
+  {{- if not .Values.secrets.existingSecret -}}
+    {{- fail "migrate.preUpgradeJob.enabled requires secrets.existingSecret because pre-install hooks cannot consume chart-generated secrets" -}}
+  {{- end -}}
+  {{- if .Values.migrate.autoMigrate -}}
+    {{- fail "migrate.preUpgradeJob.enabled requires migrate.autoMigrate=false so migrations have one owner" -}}
+  {{- end -}}
+{{- end -}}
+
+{{/* Scrydon is an opt-in downstream composition profile. These checks keep a
+     partial profile from silently falling back to stock identity or transport. */}}
+{{- if and .Values.scrydon.regulated (not .Values.scrydon.enabled) -}}
+  {{- fail "scrydon.regulated=true requires scrydon.enabled=true" -}}
+{{- end -}}
+{{- if .Values.scrydon.enabled -}}
+  {{- if not .Values.scrydon.providerSecret.name -}}
+    {{- fail "scrydon.providerSecret.name is required when scrydon.enabled=true" -}}
+  {{- end -}}
+  {{- if ne .Values.scrydon.dapr.appId "buzz-relay" -}}
+    {{- fail "scrydon.dapr.appId must be buzz-relay to match the provider workload SPIFFE binding" -}}
+  {{- end -}}
+  {{- if not .Values.scrydon.dapr.trustDomain -}}
+    {{- fail "scrydon.dapr.trustDomain is required when scrydon.enabled=true" -}}
+  {{- end -}}
+  {{- if not .Values.scrydon.dapr.apiPlatform.namespace -}}
+    {{- fail "scrydon.dapr.apiPlatform.namespace is required when scrydon.enabled=true" -}}
+  {{- end -}}
+  {{- if not .Values.relay.requireAuthToken -}}
+    {{- fail "scrydon.enabled requires relay.requireAuthToken=true" -}}
+  {{- end -}}
+  {{- if not .Values.relay.requireRelayMembership -}}
+    {{- fail "scrydon.enabled requires relay.requireRelayMembership=true" -}}
+  {{- end -}}
+{{- end -}}
+
+{{/* The regulated profile is deliberately fail-closed. It establishes a
+     deployable control baseline; accrediting-authority disposition remains an
+     external go/no-go gate and is never inferred from a successful render. */}}
+{{- if .Values.scrydon.regulated -}}
+  {{- if not (hasPrefix "wss://" .Values.relayUrl) -}}
+    {{- fail "scrydon.regulated requires relayUrl to use wss://" -}}
+  {{- end -}}
+  {{- if and .Values.mediaBaseUrl (not (hasPrefix "https://" .Values.mediaBaseUrl)) -}}
+    {{- fail "scrydon.regulated requires mediaBaseUrl to use https:// when explicitly set" -}}
+  {{- end -}}
+  {{- if not .Values.image.digest -}}
+    {{- fail "scrydon.regulated requires image.digest for immutable relay delivery" -}}
+  {{- end -}}
+  {{- if not .Values.secrets.existingSecret -}}
+    {{- fail "scrydon.regulated requires secrets.existingSecret" -}}
+  {{- end -}}
+  {{- if or .Values.secrets.relayPrivateKey .Values.secrets.gitHookHmacSecret .Values.s3.accessKey .Values.s3.secretKey -}}
+    {{- fail "scrydon.regulated forbids inline secrets; use secrets.existingSecret" -}}
+  {{- end -}}
+  {{- if or .Values.quickstart .Values.postgresql.enabled .Values.redis.enabled .Values.minio.enabled -}}
+    {{- fail "scrydon.regulated forbids quickstart and bundled PostgreSQL/Redis/MinIO" -}}
+  {{- end -}}
+  {{- if or .Values.externalPostgresql.url .Values.externalRedis.url -}}
+    {{- fail "scrydon.regulated keeps DATABASE_URL and REDIS_URL out of values; provide both in secrets.existingSecret" -}}
+  {{- end -}}
+  {{- if not (hasPrefix "https://" .Values.s3.endpoint) -}}
+    {{- fail "scrydon.regulated requires an explicit https:// S3-compatible endpoint" -}}
+  {{- end -}}
+  {{- if lt $minimumReplicas 2 -}}
+    {{- fail "scrydon.regulated requires at least two relay replicas" -}}
+  {{- end -}}
+  {{- if .Values.persistence.git.enabled -}}
+    {{- fail "scrydon.regulated requires persistence.git.enabled=false so HA replicas use isolated ephemeral scratch" -}}
+  {{- end -}}
+  {{- if .Values.relay.allowNipOaAuth -}}
+    {{- fail "scrydon.regulated requires relay.allowNipOaAuth=false" -}}
+  {{- end -}}
+  {{- if or .Values.pairingRelay.enabled .Values.pairingRelay.url -}}
+    {{- fail "scrydon.regulated disables the public pairing relay" -}}
+  {{- end -}}
+  {{- if .Values.relay.huddleAudioAvailable -}}
+    {{- fail "scrydon.regulated disables huddle audio until an accredited media path exists" -}}
+  {{- end -}}
+  {{- if or .Values.migrate.autoMigrate (not .Values.migrate.preUpgradeJob.enabled) -}}
+    {{- fail "scrydon.regulated requires migrate.autoMigrate=false and migrate.preUpgradeJob.enabled=true" -}}
+  {{- end -}}
+  {{- if not .Values.podDisruptionBudget.enabled -}}
+    {{- fail "scrydon.regulated requires podDisruptionBudget.enabled=true" -}}
+  {{- end -}}
+  {{- if not .Values.serviceMonitor.enabled -}}
+    {{- fail "scrydon.regulated requires serviceMonitor.enabled=true" -}}
+  {{- end -}}
+  {{- if or (not .Values.scrydon.networkPolicy.enabled) (eq (len .Values.scrydon.networkPolicy.ingress) 0) (eq (len .Values.scrydon.networkPolicy.egress) 0) -}}
+    {{- fail "scrydon.regulated requires a default-deny NetworkPolicy with explicit ingress and egress rules" -}}
+  {{- end -}}
+  {{- if or (not .Values.scrydon.valkey.dedicated) (not .Values.scrydon.valkey.requireTls) (not .Values.scrydon.valkey.qualification.enabled) -}}
+    {{- fail "scrydon.regulated requires dedicated TLS Valkey and the qualification Job" -}}
+  {{- end -}}
+  {{- if not .Values.scrydon.valkey.qualification.image.digest -}}
+    {{- fail "scrydon.regulated requires an immutable Valkey qualification image digest" -}}
+  {{- end -}}
+{{- end -}}
+
 {{- end -}}

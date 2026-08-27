@@ -1,0 +1,21 @@
+{{- if and .Values.scrydon.enabled .Values.scrydon.networkPolicy.enabled }}
+{{- include "buzz.validate" . }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "buzz.fullname" . }}-relay
+  labels:
+    {{- include "buzz.labels" . | nindent 4 }}
+    app.kubernetes.io/component: relay
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "buzz.relaySelectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    {{- toYaml .Values.scrydon.networkPolicy.ingress | nindent 4 }}
+  egress:
+    {{- toYaml .Values.scrydon.networkPolicy.egress | nindent 4 }}
+{{- end }}

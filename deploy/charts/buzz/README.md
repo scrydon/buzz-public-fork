@@ -67,6 +67,57 @@ See:
 
 The chart fails at `helm install` / `helm template` time with a clear message if any of these are missing or malformed (see `templates/_validate.tpl`).
 
+## Scrydon provider profile
+
+The downstream `scrydon/buzz` distribution adds an opt-in deployment profile;
+all stock values and behavior remain unchanged while `scrydon.enabled=false`.
+The profile composes Buzz with Scrydon's authoritative Better Auth, SCIM,
+authorization, DLP, Audit Log, Agentic, and HITL services through the existing
+provider interfaces and a local Dapr sidecar.
+
+Install the Scrydon control-plane chart first with
+`collaboration.buzz.enabled=true`. It creates `scrydon-buzz-provider` in the
+collaboration namespace from three explicit secret-store values:
+
+- the purpose-specific Dapr API token used only by `buzz-relay`;
+- the api-platform app token used to verify the response workload binding;
+- the canonical organization/community/host tenant mapping JSON.
+
+Then install this chart in that same namespace with
+[`examples/scrydon-regulated-values.yaml`](examples/scrydon-regulated-values.yaml)
+as the starting overlay:
+
+```sh
+helm upgrade --install buzz oci://ghcr.io/scrydon/buzz/charts/buzz \
+  --version 0.1.9-scrydon.1 \
+  --namespace scrydon-collaboration \
+  -f examples/scrydon-regulated-values.yaml
+```
+
+The `scrydon.regulated=true` render gate requires immutable relay and probe
+images, external PostgreSQL and object storage, a dedicated TLS Valkey URL from
+`secrets.existingSecret`, reviewed pre-rollout migrations, at least two relay
+replicas, a disruption budget, monitoring, and explicit ingress/egress policy.
+It also disables NIP-OA authentication, the public pairing relay, huddle audio,
+and relay-proxied GIF search. The Valkey hook verifies the Redis-protocol
+operations Buzz depends on—PING, `SET NX EX`, GET/MGET, TTL, the exact
+INCR/EXPIRE Lua shape, sorted sets, Pub/Sub/PSUBSCRIBE, SCAN, and UNLINK—before
+install or upgrade. Reconnect/failover, ACL rotation, multi-node deletion, and
+load qualification remain environment-specific release gates.
+
+Buzz PostgreSQL owns only collaboration state after cutover: communities,
+channels, DMs, signed events, threads, reactions, unread/search metadata, and
+the isolated Scrydon evidence outbox. It does not replace Scrydon's identity,
+policy, domain-resource, Agentic/HITL, migration, or compliance stores. Valkey
+is used directly through Redis protocol compatibility because Dapr Pub/Sub does
+not implement Buzz's presence, typing, TTL, Lua/atomic, or fan-out semantics.
+
+Nostr remains a private signed-event transport and device/agent signing layer,
+not enterprise IAM, clearance, or PKI. A successful regulated render is not an
+accreditation claim: each government/NATO deployment still requires written
+disposition for Nostr and BIP-340/secp256k1. If the accrediting authority rejects
+that transport, the Buzz cutover remains blocked for that deployment profile.
+
 ## S3 URL addressing
 
 Buzz uses one URL style for both media and Git/CAS object-store requests:
@@ -222,7 +273,15 @@ Schema migrations are embedded in the relay binary via `sqlx::migrate!` and run 
 
 Migration 0032 is a hard compatibility boundary for relay versions that publish repaired channel rosters. The relay verifies the roster-fence trigger catalog and behavior before opening listeners and refuses to start if 0032 is missing or inert. Apply migrations before rolling the relay; for large installations, prefer a controlled `buzz-admin migrate` job with PostgreSQL lock monitoring before the code rollout.
 
-If you prefer decoupling migrations from serving, set `migrate.autoMigrate=false`. **In that mode the chart does not run migrations for you** — you own running `buzz-admin migrate` (separate Pod / one-shot Job) against the database before every `helm install` / `helm upgrade`. Readiness probes only verify DB connectivity, not schema freshness, so a pod will appear healthy against an unmigrated schema and fail under load. A pre-upgrade Helm Job for this is on the chart roadmap; the values knob `migrate.preUpgradeJob.enabled` is reserved.
+To decouple migrations from serving, set `migrate.autoMigrate=false` and
+`migrate.preUpgradeJob.enabled=true`. The chart then runs
+`buzz-admin migrate` as a blocking `pre-install,pre-upgrade` Helm hook before
+the relay rolls. This mode requires `secrets.existingSecret`, because a
+pre-install hook cannot consume a Secret created later by the same release.
+Leaving both migration modes disabled means the operator owns running the same
+command out of band before every install or upgrade. Readiness verifies database
+connectivity, not arbitrary schema freshness, so never roll new relay code before
+the reviewed migration step completes.
 
 ## Backups
 
@@ -231,7 +290,8 @@ Save these. Losing any of them is data loss. See NOTES.txt printed by `helm inst
 1. `BUZZ_RELAY_PRIVATE_KEY` — relay identity. Rotating it = new identity (federation peers will not recognize the relay).
 2. PostgreSQL database — the canonical event store.
 3. S3 bucket — media blobs (chart default bucket: `buzz-media`).
-4. Git PVC — repo on-disk state served by the relay's git endpoint.
+4. S3 Git/CAS objects and PostgreSQL Git name/pointer state. The relay's Git
+   volume is bounded scratch and is intentionally ephemeral in HA deployments.
 5. Owner private key — held by the operator, not by this chart. Restore by re-installing with the same `ownerPubkey`.
 
 ## Honest limitations (v1)

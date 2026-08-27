@@ -1,0 +1,136 @@
+suite: Scrydon deployment profile
+templates:
+  - templates/deployment.yaml
+  - templates/secret-chart.yaml
+  - templates/scrydon-dapr-config.yaml
+  - templates/scrydon-networkpolicy.yaml
+  - templates/migration-job.yaml
+  - templates/scrydon-valkey-qualification-job.yaml
+set:
+  image.repository: ghcr.io/scrydon/buzz
+  image.digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  relayUrl: wss://collaboration.example.test
+  ownerPubkey: abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
+  replicaCount: 3
+  secrets.existingSecret: buzz-runtime
+  s3.endpoint: https://objects.example.test
+  s3.bucket: buzz-media
+  relay.allowNipOaAuth: false
+  relay.huddleAudioAvailable: false
+  persistence.git.enabled: false
+  migrate.autoMigrate: false
+  migrate.preUpgradeJob.enabled: true
+  podDisruptionBudget.enabled: true
+  podDisruptionBudget.minAvailable: 2
+  serviceMonitor.enabled: true
+  scrydon.enabled: true
+  scrydon.regulated: true
+  scrydon.providerSecret.name: scrydon-buzz-provider
+  scrydon.dapr.trustDomain: scrydon.test
+  scrydon.dapr.apiPlatform.namespace: scrydon-platform
+  scrydon.networkPolicy.enabled: true
+  scrydon.networkPolicy.ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: scrydon-edge
+      ports:
+        - protocol: TCP
+          port: 3000
+  scrydon.networkPolicy.egress:
+    - to:
+        - ipBlock:
+            cidr: 10.0.0.0/8
+      ports:
+        - protocol: TCP
+          port: 443
+  scrydon.valkey.dedicated: true
+  scrydon.valkey.requireTls: true
+  scrydon.valkey.qualification.enabled: true
+  scrydon.valkey.qualification.image.repository: registry.example.test/valkey/valkey
+  scrydon.valkey.qualification.image.digest: sha256:e0eb7c480958d32bdc4357a74bdd70653ae15f2f9b4c93c4a5a9fad1dc471c84
+tests:
+  - it: binds the relay to the Scrydon Dapr and provider-secret contract
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels["scrydon.io/dapr-mesh"]
+          value: "true"
+        template: templates/deployment.yaml
+      - equal:
+          path: spec.template.metadata.annotations["dapr.io/app-id"]
+          value: buzz-relay
+        template: templates/deployment.yaml
+      - equal:
+          path: spec.template.metadata.annotations["dapr.io/api-token-secret"]
+          value: scrydon-buzz-provider
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: BUZZ_PROVIDER_PROFILE
+            value: scrydon
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SCRYDON_API_PLATFORM_DAPR_NAMESPACE
+            value: scrydon-platform
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: BUZZ_KLIPY_API_KEY
+        template: templates/deployment.yaml
+
+  - it: renders a deny-by-default Dapr configuration and explicit network policy
+    asserts:
+      - equal:
+          path: spec.accessControl.defaultAction
+          value: deny
+        template: templates/scrydon-dapr-config.yaml
+      - equal:
+          path: spec.accessControl.trustDomain
+          value: scrydon.test
+        template: templates/scrydon-dapr-config.yaml
+      - equal:
+          path: spec.policyTypes[0]
+          value: Ingress
+        template: templates/scrydon-networkpolicy.yaml
+      - equal:
+          path: spec.policyTypes[1]
+          value: Egress
+        template: templates/scrydon-networkpolicy.yaml
+
+  - it: runs reviewed migrations before install and upgrade
+    asserts:
+      - equal:
+          path: metadata.annotations["helm.sh/hook"]
+          value: pre-install,pre-upgrade
+        template: templates/migration-job.yaml
+      - equal:
+          path: spec.template.spec.containers[0].command[0]
+          value: /usr/local/bin/buzz-admin
+        template: templates/migration-job.yaml
+      - equal:
+          path: spec.template.spec.containers[0].args[0]
+          value: migrate
+        template: templates/migration-job.yaml
+      - equal:
+          path: spec.template.spec.containers[0].env[0].valueFrom.secretKeyRef.name
+          value: buzz-runtime
+        template: templates/migration-job.yaml
+
+  - it: qualifies the dedicated TLS Valkey protocol before rollout
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: registry.example.test/valkey/valkey@sha256:e0eb7c480958d32bdc4357a74bdd70653ae15f2f9b4c93c4a5a9fad1dc471c84
+        template: templates/scrydon-valkey-qualification-job.yaml
+      - equal:
+          path: spec.template.spec.containers[0].env[0].valueFrom.secretKeyRef.key
+          value: REDIS_URL
+        template: templates/scrydon-valkey-qualification-job.yaml
+      - equal:
+          path: spec.template.spec.containers[0].env[1].value
+          value: "true"
+        template: templates/scrydon-valkey-qualification-job.yaml

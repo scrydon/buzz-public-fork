@@ -1,0 +1,58 @@
+suite: Scrydon regulated validation
+templates:
+  - templates/deployment.yaml
+tests:
+  - it: rejects a mutable relay image
+    set: &regulated
+      relayUrl: wss://collaboration.example.test
+      ownerPubkey: abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
+      replicaCount: 3
+      image.digest: ""
+      secrets.existingSecret: buzz-runtime
+      s3.endpoint: https://objects.example.test
+      relay.allowNipOaAuth: false
+      relay.huddleAudioAvailable: false
+      persistence.git.enabled: false
+      migrate.autoMigrate: false
+      migrate.preUpgradeJob.enabled: true
+      podDisruptionBudget.enabled: true
+      serviceMonitor.enabled: true
+      scrydon.enabled: true
+      scrydon.regulated: true
+      scrydon.providerSecret.name: scrydon-buzz-provider
+      scrydon.dapr.trustDomain: scrydon.test
+      scrydon.dapr.apiPlatform.namespace: scrydon-platform
+      scrydon.networkPolicy.enabled: true
+      scrydon.networkPolicy.ingress:
+        - ports:
+            - protocol: TCP
+              port: 3000
+      scrydon.networkPolicy.egress:
+        - ports:
+            - protocol: TCP
+              port: 443
+      scrydon.valkey.dedicated: true
+      scrydon.valkey.requireTls: true
+      scrydon.valkey.qualification.enabled: true
+      scrydon.valkey.qualification.image.digest: sha256:e0eb7c480958d32bdc4357a74bdd70653ae15f2f9b4c93c4a5a9fad1dc471c84
+    asserts:
+      - failedTemplate:
+          errorMessage: scrydon.regulated requires image.digest for immutable relay delivery
+
+  - it: rejects a non-TLS Valkey declaration
+    set:
+      <<: *regulated
+      image.digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      scrydon.valkey.requireTls: false
+    asserts:
+      - failedTemplate:
+          errorMessage: scrydon.regulated requires dedicated TLS Valkey and the qualification Job
+
+  - it: rejects public NIP-OA authentication
+    set:
+      <<: *regulated
+      image.digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      relay.allowNipOaAuth: true
+    asserts:
+      - failedTemplate:
+          errorMessage: scrydon.regulated requires relay.allowNipOaAuth=false

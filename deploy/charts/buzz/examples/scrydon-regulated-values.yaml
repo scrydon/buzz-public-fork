@@ -1,0 +1,87 @@
+# Scrydon regulated-profile example. Replace every placeholder, narrow the
+# NetworkPolicy to the deployment topology, and pre-create both referenced
+# Secrets before installing this release.
+image:
+  repository: ghcr.io/scrydon/buzz
+  digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+relayUrl: wss://collaboration.example.com
+ownerPubkey: "0000000000000000000000000000000000000000000000000000000000000000"
+replicaCount: 3
+
+# DATABASE_URL, REDIS_URL, relay identity/HMAC, and S3 credentials.
+secrets:
+  existingSecret: buzz-runtime
+
+s3:
+  endpoint: https://objects.example.com
+  bucket: buzz-media
+
+relay:
+  allowNipOaAuth: false
+  huddleAudioAvailable: false
+  corsOrigins:
+    - https://collaboration.example.com
+
+persistence:
+  git:
+    enabled: false
+
+migrate:
+  autoMigrate: false
+  preUpgradeJob:
+    enabled: true
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 2
+
+serviceMonitor:
+  enabled: true
+
+scrydon:
+  enabled: true
+  regulated: true
+  # Created by helm/scrydon or the deployment's external-secret controller.
+  providerSecret:
+    name: scrydon-buzz-provider
+  dapr:
+    trustDomain: scrydon.example
+    apiPlatform:
+      namespace: scrydon-platform
+  networkPolicy:
+    enabled: true
+    ingress:
+      - from:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: scrydon-edge
+        ports:
+          - protocol: TCP
+            port: 3000
+    egress:
+      # DNS. Add the cluster's Dapr control-plane, PostgreSQL, Valkey, and S3
+      # destinations explicitly; the sample private CIDR is not production-safe.
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: kube-system
+        ports:
+          - { protocol: UDP, port: 53 }
+          - { protocol: TCP, port: 53 }
+      - to:
+          - ipBlock:
+              cidr: 10.0.0.0/8
+        ports:
+          - { protocol: TCP, port: 443 }
+          - { protocol: TCP, port: 5432 }
+          - { protocol: TCP, port: 6379 }
+  valkey:
+    dedicated: true
+    requireTls: true
+    qualification:
+      enabled: true
+      image:
+        repository: valkey/valkey
+        tag: "8.1-alpine"
+        digest: sha256:e0eb7c480958d32bdc4357a74bdd70653ae15f2f9b4c93c4a5a9fad1dc471c84

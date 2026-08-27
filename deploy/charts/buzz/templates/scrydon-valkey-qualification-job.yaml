@@ -1,0 +1,177 @@
+{{- if and .Values.scrydon.enabled .Values.scrydon.valkey.qualification.enabled }}
+{{- include "buzz.validate" . }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "buzz.fullname" . }}-valkey-qualification
+  labels:
+    {{- include "buzz.labels" . | nindent 4 }}
+    app.kubernetes.io/component: valkey-qualification
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-9"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ .Values.scrydon.valkey.qualification.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.scrydon.valkey.qualification.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "buzz.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: valkey-qualification
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Mi
+      containers:
+        - name: qualify
+          image: {{ include "buzz.scrydonValkeyImage" . }}
+          imagePullPolicy: {{ .Values.scrydon.valkey.qualification.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          env:
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "buzz.envSecretName" . }}
+                  key: REDIS_URL
+            - name: REQUIRE_TLS
+              value: {{ .Values.scrydon.valkey.requireTls | quote }}
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              case "$REDIS_URL" in
+                rediss://*) ;;
+                *)
+                  if [ "$REQUIRE_TLS" = "true" ]; then
+                    echo "Valkey qualification requires a rediss:// URL" >&2
+                    exit 1
+                  fi
+                  ;;
+              esac
+
+              valkey() {
+                valkey-cli -u "$REDIS_URL" --no-auth-warning --raw "$@"
+              }
+
+              if [ "$(valkey PING)" != "PONG" ]; then
+                echo "Valkey PING failed" >&2
+                exit 1
+              fi
+
+              prefix="scrydon:buzz:qualification:${POD_NAME}"
+              ttl_key="${prefix}:ttl"
+              mget_key="${prefix}:mget"
+              rate_key="${prefix}:rate"
+              sorted_key="${prefix}:sorted"
+              channel="${prefix}:pubsub"
+              subscriber_pid=""
+              pattern_subscriber_pid=""
+              cleanup() {
+                if [ -n "$subscriber_pid" ]; then
+                  kill "$subscriber_pid" 2>/dev/null || true
+                fi
+                if [ -n "$pattern_subscriber_pid" ]; then
+                  kill "$pattern_subscriber_pid" 2>/dev/null || true
+                fi
+                valkey UNLINK "$ttl_key" "$mget_key" "$rate_key" "$sorted_key" >/dev/null 2>&1 || true
+              }
+              trap cleanup EXIT INT TERM
+
+              if [ "$(valkey SET "$ttl_key" alive EX 30 NX)" != "OK" ]; then
+                echo "Valkey SET NX EX failed" >&2
+                exit 1
+              fi
+              ttl="$(valkey TTL "$ttl_key")"
+              if [ "$ttl" -le 0 ] || [ "$ttl" -gt 30 ]; then
+                echo "Valkey TTL semantics failed" >&2
+                exit 1
+              fi
+              valkey SET "$mget_key" second EX 30 >/dev/null
+              mget_result="$(valkey MGET "$ttl_key" "$mget_key")"
+              if [ "$(printf '%s\n' "$mget_result" | sed -n '1p')" != "alive" ] || [ "$(printf '%s\n' "$mget_result" | sed -n '2p')" != "second" ]; then
+                echo "Valkey MGET semantics failed" >&2
+                exit 1
+              fi
+              rate_result="$(valkey EVAL "local count = redis.call('INCR', KEYS[1]); if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]); end; local ttl = redis.call('TTL', KEYS[1]); return {count, ttl}" 1 "$rate_key" 30)"
+              if [ "$(printf '%s\n' "$rate_result" | sed -n '1p')" != "1" ] || [ "$(printf '%s\n' "$rate_result" | sed -n '2p')" != "30" ]; then
+                echo "Valkey rate-limit Lua/INCR/EXPIRE semantics failed" >&2
+                exit 1
+              fi
+              valkey ZADD "$sorted_key" 42 member >/dev/null
+              if [ "$(valkey ZSCORE "$sorted_key" member)" != "42" ]; then
+                echo "Valkey sorted-set semantics failed" >&2
+                exit 1
+              fi
+
+              valkey-cli -u "$REDIS_URL" --no-auth-warning --raw SUBSCRIBE "$channel" >/tmp/valkey-pubsub.out 2>&1 &
+              subscriber_pid="$!"
+              valkey-cli -u "$REDIS_URL" --no-auth-warning --raw PSUBSCRIBE "${prefix}:*" >/tmp/valkey-psubsub.out 2>&1 &
+              pattern_subscriber_pid="$!"
+              subscribers=0
+              pattern_subscribers=0
+              attempts=0
+              while [ "$attempts" -lt 20 ]; do
+                subscribers="$(valkey PUBSUB NUMSUB "$channel" | tail -n 1)"
+                pattern_subscribers="$(valkey PUBSUB NUMPAT)"
+                if [ "$subscribers" -ge 1 ] 2>/dev/null && [ "$pattern_subscribers" -ge 1 ] 2>/dev/null; then
+                  break
+                fi
+                attempts=$((attempts + 1))
+                sleep 0.1
+              done
+              if [ "$subscribers" -lt 1 ] 2>/dev/null || [ "$pattern_subscribers" -lt 1 ] 2>/dev/null; then
+                echo "Valkey Pub/Sub or PSUBSCRIBE registration failed" >&2
+                exit 1
+              fi
+              if [ "$(valkey PUBLISH "$channel" qualified)" -lt 1 ]; then
+                echo "Valkey Pub/Sub delivery failed" >&2
+                exit 1
+              fi
+              attempts=0
+              while [ "$attempts" -lt 20 ] && { ! grep -q '^qualified$' /tmp/valkey-pubsub.out || ! grep -q '^qualified$' /tmp/valkey-psubsub.out; }; do
+                attempts=$((attempts + 1))
+                sleep 0.1
+              done
+              if ! grep -q '^qualified$' /tmp/valkey-pubsub.out || ! grep -q '^qualified$' /tmp/valkey-psubsub.out; then
+                echo "Valkey Pub/Sub or PSUBSCRIBE payload was not observed" >&2
+                exit 1
+              fi
+
+              scan_result="$(valkey SCAN 0 MATCH "${prefix}:*" COUNT 100)"
+              if ! printf '%s\n' "$scan_result" | grep -q "^${ttl_key}$"; then
+                echo "Valkey SCAN did not return a qualified key" >&2
+                exit 1
+              fi
+              if [ "$(valkey UNLINK "$mget_key")" != "1" ] || [ -n "$(valkey GET "$mget_key")" ]; then
+                echo "Valkey UNLINK semantics failed" >&2
+                exit 1
+              fi
+
+              echo "Valkey command qualification passed"
+          resources:
+            {{- toYaml .Values.scrydon.valkey.qualification.resources | nindent 12 }}
+{{- end }}

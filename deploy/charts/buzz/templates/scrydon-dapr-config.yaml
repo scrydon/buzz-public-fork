@@ -1,0 +1,19 @@
+{{- if .Values.scrydon.enabled }}
+{{- include "buzz.validate" . }}
+apiVersion: dapr.io/v1alpha1
+kind: Configuration
+metadata:
+  name: {{ .Values.scrydon.dapr.configName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "buzz.labels" . | nindent 4 }}
+    app.kubernetes.io/component: relay-dapr
+spec:
+  accessControl:
+    defaultAction: deny
+    trustDomain: {{ .Values.scrydon.dapr.trustDomain | quote }}
+  logging:
+    apiLogging:
+      enabled: true
+      obfuscateURLs: false
+{{- end }}

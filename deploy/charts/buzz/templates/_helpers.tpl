@@ -61,6 +61,16 @@ app.kubernetes.io/component: relay
 {{- end -}}
 {{- end -}}
 
+{{/* Immutable-capable image reference for the Scrydon Valkey qualification Job. */}}
+{{- define "buzz.scrydonValkeyImage" -}}
+{{- $image := .Values.scrydon.valkey.qualification.image -}}
+{{- if $image.digest -}}
+{{- printf "%s@%s" $image.repository $image.digest -}}
+{{- else -}}
+{{- printf "%s:%s" $image.repository $image.tag -}}
+{{- end -}}
+{{- end -}}
+
 {{/*
 Name of the chart-managed Secret holding relay-identity material and any
 chart-composed connection strings.

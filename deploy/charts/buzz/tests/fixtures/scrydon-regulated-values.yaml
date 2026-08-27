@@ -1,0 +1,87 @@
+# Scrydon regulated render contract. Credentials and tenant mappings are
+# pre-created; URLs carrying credentials never enter Helm values.
+image:
+  repository: ghcr.io/scrydon/buzz
+  digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+relayUrl: wss://collaboration.example.test
+ownerPubkey: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+replicaCount: 3
+
+secrets:
+  existingSecret: buzz-runtime
+
+s3:
+  endpoint: https://objects.example.test
+  bucket: buzz-media
+
+relay:
+  allowNipOaAuth: false
+  huddleAudioAvailable: false
+  corsOrigins:
+    - https://collaboration.example.test
+
+persistence:
+  git:
+    enabled: false
+
+migrate:
+  autoMigrate: false
+  preUpgradeJob:
+    enabled: true
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 2
+
+serviceMonitor:
+  enabled: true
+
+scrydon:
+  enabled: true
+  regulated: true
+  providerSecret:
+    name: scrydon-buzz-provider
+  dapr:
+    trustDomain: scrydon.test
+    apiPlatform:
+      namespace: scrydon-platform
+  networkPolicy:
+    enabled: true
+    ingress:
+      - from:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: scrydon-edge
+        ports:
+          - protocol: TCP
+            port: 3000
+    egress:
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: kube-system
+        ports:
+          - protocol: UDP
+            port: 53
+          - protocol: TCP
+            port: 53
+      - to:
+          - ipBlock:
+              cidr: 10.0.0.0/8
+        ports:
+          - protocol: TCP
+            port: 443
+          - protocol: TCP
+            port: 5432
+          - protocol: TCP
+            port: 6379
+  valkey:
+    dedicated: true
+    requireTls: true
+    qualification:
+      enabled: true
+      image:
+        repository: registry.example.test/valkey/valkey
+        tag: "8.1-alpine"
+        digest: sha256:e0eb7c480958d32bdc4357a74bdd70653ae15f2f9b4c93c4a5a9fad1dc471c84

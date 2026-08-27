@@ -101,6 +101,60 @@ secrets:
   relayPrivateKey: ""
   gitHookHmacSecret: ""
 
+# ── Scrydon provider profile (downstream, opt-in) ───────────────────────────
+# Stock Buzz rendering is unchanged while this block is disabled. Scrydon owns
+# enterprise identity, policy, DLP, agent state, and the values in providerSecret;
+# Buzz remains the collaboration event store and signed-event transport.
+scrydon:
+  enabled: false
+  # Adds the deployment-time controls required by the Scrydon regulated
+  # profile. This is an operator gate, not a claim that Nostr/BIP-340 is an
+  # accredited workforce identity or FIPS primitive.
+  regulated: false
+  providerSecret:
+    # Pre-created in the Buzz release namespace by Scrydon or an external
+    # secret controller. The chart never copies or generates these values.
+    name: ""
+    daprApiTokenKey: token
+    apiPlatformAppTokenKey: api-platform-token
+    tenantMappingsKey: tenants.json
+  dapr:
+    appId: buzz-relay
+    httpPort: 3500
+    configName: buzz-relay-config
+    trustDomain: ""
+    apiPlatform:
+      appId: api-platform
+      namespace: ""
+  # Default-deny NetworkPolicy. Provide complete ingress and egress rule arrays
+  # for the cluster's ingress, DNS, PostgreSQL, Valkey, object storage, and Dapr
+  # control-plane topology. Regulated renders require both arrays to be nonempty.
+  networkPolicy:
+    enabled: false
+    ingress: []
+    egress: []
+  valkey:
+    # Declarations are checked by the regulated render gate; the qualification
+    # Job independently proves the Redis-protocol operations Buzz actually uses.
+    dedicated: false
+    requireTls: false
+    qualification:
+      enabled: false
+      image:
+        repository: valkey/valkey
+        tag: "8.1-alpine"
+        digest: ""
+        pullPolicy: IfNotPresent
+      backoffLimit: 1
+      activeDeadlineSeconds: 120
+      resources:
+        requests:
+          cpu: "25m"
+          memory: "32Mi"
+        limits:
+          cpu: "250m"
+          memory: "128Mi"
+
 # ── Relay behavior ───────────────────────────────────────────────────────────
 relay:
   bindAddr: "0.0.0.0:3000"

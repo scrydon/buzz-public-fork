@@ -21,12 +21,25 @@ spec:
     metadata:
       labels:
         {{- include "buzz.relaySelectorLabels" . | nindent 8 }}
+        {{- if .Values.scrydon.enabled }}
+        scrydon.io/dapr-mesh: "true"
+        {{- end }}
         {{- with .Values.relay.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
       annotations:
         # Roll pods when the chart-managed Secret changes.
         checksum/secret: {{ include (print $.Template.BasePath "/secret-chart.yaml") . | sha256sum }}
+        {{- if .Values.scrydon.enabled }}
+        dapr.io/enabled: "true"
+        dapr.io/app-id: {{ .Values.scrydon.dapr.appId | quote }}
+        dapr.io/app-port: "3000"
+        dapr.io/app-protocol: "http"
+        dapr.io/config: {{ .Values.scrydon.dapr.configName | quote }}
+        dapr.io/api-token-secret: {{ .Values.scrydon.providerSecret.name | quote }}
+        dapr.io/read-buffer-size: "32Ki"
+        dapr.io/sidecar-seccomp-profile-type: "RuntimeDefault"
+        {{- end }}
         {{- with .Values.relay.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -124,6 +137,31 @@ spec:
             {{- end }}
             - { name: BUZZ_MEDIA_BASE_URL, value: {{ include "buzz.mediaBaseUrl" . | quote }} }
 
+            {{- if .Values.scrydon.enabled }}
+            # ── Scrydon authority profile ───────────────────────────
+            - { name: BUZZ_PROVIDER_PROFILE, value: "scrydon" }
+            - { name: DAPR_HTTP_PORT, value: {{ .Values.scrydon.dapr.httpPort | quote }} }
+            - { name: BUZZ_DAPR_NAMESPACE, value: {{ .Release.Namespace | quote }} }
+            - { name: DAPR_TRUST_DOMAIN, value: {{ .Values.scrydon.dapr.trustDomain | quote }} }
+            - { name: SCRYDON_API_PLATFORM_DAPR_APP_ID, value: {{ .Values.scrydon.dapr.apiPlatform.appId | quote }} }
+            - { name: SCRYDON_API_PLATFORM_DAPR_NAMESPACE, value: {{ .Values.scrydon.dapr.apiPlatform.namespace | quote }} }
+            - name: DAPR_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.scrydon.providerSecret.name }}
+                  key: {{ .Values.scrydon.providerSecret.daprApiTokenKey }}
+            - name: APP_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.scrydon.providerSecret.name }}
+                  key: {{ .Values.scrydon.providerSecret.apiPlatformAppTokenKey }}
+            - name: SCRYDON_BUZZ_TENANTS_JSON
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.scrydon.providerSecret.name }}
+                  key: {{ .Values.scrydon.providerSecret.tenantMappingsKey }}
+            {{- end }}
+
             # ── Behavior ─────────────────────────────────────────────
             - { name: BUZZ_MAX_CONNECTIONS,        value: {{ .Values.relay.maxConnections | quote }} }
             - { name: BUZZ_MAX_CONCURRENT_HANDLERS, value: {{ .Values.relay.maxConcurrentHandlers | quote }} }
@@ -215,12 +253,14 @@ spec:
                   name: {{ include "buzz.envSecretName" . }}
                   key: BUZZ_S3_SECRET_KEY
                   optional: true
+            {{- if not .Values.scrydon.regulated }}
             - name: BUZZ_KLIPY_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ include "buzz.envSecretName" . }}
                   key: BUZZ_KLIPY_API_KEY
                   optional: true
+            {{- end }}
 
             - name: BUZZ_HUDDLE_AUDIO_AVAILABLE
               value: {{ include "buzz.huddleAudioAvailable" . | quote }}

@@ -56,6 +56,87 @@
         "gitHookHmacSecret": { "type": "string" }
       }
     },
+    "scrydon": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "regulated": { "type": "boolean" },
+        "providerSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": { "type": "string" },
+            "daprApiTokenKey": { "type": "string", "minLength": 1 },
+            "apiPlatformAppTokenKey": { "type": "string", "minLength": 1 },
+            "tenantMappingsKey": { "type": "string", "minLength": 1 }
+          },
+          "required": ["name", "daprApiTokenKey", "apiPlatformAppTokenKey", "tenantMappingsKey"]
+        },
+        "dapr": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "appId": { "type": "string", "pattern": "^[a-z0-9][a-z0-9.-]{0,62}$" },
+            "httpPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "configName": { "type": "string", "pattern": "^[a-z0-9][a-z0-9.-]{0,62}$" },
+            "trustDomain": { "type": "string" },
+            "apiPlatform": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "appId": { "type": "string", "pattern": "^[a-z0-9][a-z0-9.-]{0,62}$" },
+                "namespace": { "type": "string", "pattern": "^$|^[a-z0-9][a-z0-9.-]{0,62}$" }
+              },
+              "required": ["appId", "namespace"]
+            }
+          },
+          "required": ["appId", "httpPort", "configName", "trustDomain", "apiPlatform"]
+        },
+        "networkPolicy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "ingress": { "type": "array", "items": { "type": "object" } },
+            "egress": { "type": "array", "items": { "type": "object" } }
+          },
+          "required": ["enabled", "ingress", "egress"]
+        },
+        "valkey": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "dedicated": { "type": "boolean" },
+            "requireTls": { "type": "boolean" },
+            "qualification": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "image": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "repository": { "type": "string", "minLength": 1 },
+                    "tag": { "type": "string", "minLength": 1 },
+                    "digest": { "type": "string", "pattern": "^$|^sha256:[0-9a-f]{64}$" },
+                    "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
+                  },
+                  "required": ["repository", "tag", "digest", "pullPolicy"]
+                },
+                "backoffLimit": { "type": "integer", "minimum": 0 },
+                "activeDeadlineSeconds": { "type": "integer", "minimum": 1 },
+                "resources": { "type": "object" }
+              },
+              "required": ["enabled", "image", "backoffLimit", "activeDeadlineSeconds", "resources"]
+            }
+          },
+          "required": ["dedicated", "requireTls", "qualification"]
+        }
+      },
+      "required": ["enabled", "regulated", "providerSecret", "dapr", "networkPolicy", "valkey"]
+    },
     "relay": {
       "type": "object",
       "additionalProperties": true,
