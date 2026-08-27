@@ -115,3 +115,25 @@ test("waits for cancellation before releasing renderer ownership", async () => {
   await uploadPromise;
   assert.deepEqual(events, ["cancel-start", "cancel-finish", "release"]);
 });
+
+test("forwards the destination channel without changing injected dependency positions", async () => {
+  const startedProgressIds = new Map();
+  let observedChannel = null;
+
+  await dispatchTrackedMediaUpload(
+    {},
+    "governed",
+    new AbortController().signal,
+    startedProgressIds,
+    async (_file, _id, _signal, onDispatch, channelId) => {
+      onDispatch();
+      observedChannel = channelId;
+      return descriptor;
+    },
+    async () => undefined,
+    "channel-123",
+  );
+
+  assert.equal(observedChannel, "channel-123");
+  assert.equal(startedProgressIds.size, 0);
+});

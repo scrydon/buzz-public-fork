@@ -107,10 +107,14 @@ load qualification remain environment-specific release gates.
 
 Buzz PostgreSQL owns only collaboration state after cutover: communities,
 channels, DMs, signed events, threads, reactions, unread/search metadata, and
-the isolated Scrydon evidence outbox. It does not replace Scrydon's identity,
+the isolated Scrydon evidence outbox and governed-media locator index. Media
+bytes, allocations, scans, and release decisions remain in Scrydon; Buzz's
+locator table stores no object bytes. It does not replace Scrydon's identity,
 policy, domain-resource, Agentic/HITL, migration, or compliance stores. Valkey
 is used directly through Redis protocol compatibility because Dapr Pub/Sub does
 not implement Buzz's presence, typing, TTL, Lua/atomic, or fan-out semantics.
+See [Scrydon governed media](../../../docs/scrydon-governed-media.md) for the
+upload/read boundary, client contract, migrations, and fail-closed surfaces.
 
 Nostr remains a private signed-event transport and device/agent signing layer,
 not enterprise IAM, clearance, or PKI. A successful regulated render is not an

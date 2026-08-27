@@ -1,19 +1,18 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use nostr::{EventBuilder, JsonUtil, Keys, Kind, Tag, Timestamp};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tauri::State;
 use tokio_util::sync::CancellationToken;
 
 use crate::app_state::AppState;
-use crate::relay::{parse_json_response, relay_api_base_url_with_override, relay_error_message};
 
+use super::media_relay_upload::{do_upload, MediaGovernanceContext};
 use super::media_transcode::{
     has_heic_extension, is_heic_file, is_video_file, transcode_and_extract_poster,
     transcode_and_extract_poster_with_cancellation, transcode_heic_path_to_jpeg_bytes,
     transcode_heic_path_to_jpeg_bytes_with_cancellation,
 };
-use super::media_upload_progress::{emit_media_upload_phase, send_upload_attempt, UploadAttempt};
+use super::media_upload_progress::emit_media_upload_phase;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlobDescriptor {
@@ -43,7 +42,7 @@ pub struct BlobDescriptor {
 /// Extract the server authority from a URL for BUD-11 server tag scoping.
 ///
 /// Returns `host` for default ports (80/443), `host:port` for non-default ports.
-fn extract_server_authority(url_str: &str) -> Option<String> {
+pub(super) fn extract_server_authority(url_str: &str) -> Option<String> {
     let parsed = url::Url::parse(url_str).ok()?;
     let host = parsed.host_str()?;
     match parsed.port() {
@@ -373,40 +372,6 @@ pub(crate) fn mint_media_get_auth(state: &AppState, base_url: &str) -> Option<St
     }
 }
 
-fn sign_blossom_upload_auth(
-    keys: &Keys,
-    sha256: &str,
-    expiry_secs: u64,
-    base_url: &str,
-) -> Result<nostr::Event, String> {
-    let now = Timestamp::now().as_secs();
-    let mut tags = vec![
-        Tag::parse(vec!["t", "upload"]).map_err(|e| e.to_string())?,
-        Tag::parse(vec!["x", sha256]).map_err(|e| e.to_string())?,
-        Tag::parse(vec!["expiration", &(now + expiry_secs).to_string()])
-            .map_err(|e| e.to_string())?,
-    ];
-    if let Some(domain) = extract_server_authority(base_url) {
-        tags.push(Tag::parse(vec!["server".to_string(), domain]).map_err(|e| e.to_string())?);
-    }
-    EventBuilder::new(Kind::from(24242), "Upload buzz-media")
-        .tags(tags)
-        .sign_with_keys(keys)
-        .map_err(|e| e.to_string())
-}
-
-/// Execute the upload HTTP request. Shared by all upload entry points.
-// TODO(v2): Stream large video files to the relay instead of buffering in RAM.
-// Current approach works for videos up to ~100MB but will OOM on 500MB files.
-// Fix: use reqwest's Body::wrap_stream() to stream from the temp file directly.
-// The server already supports streaming upload via process_video_upload.
-fn should_retry_legacy_upload(status: reqwest::StatusCode) -> bool {
-    matches!(
-        status,
-        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
-    )
-}
-
 pub(crate) async fn upload_image_bytes(
     body: Vec<u8>,
     state: &AppState,
@@ -416,74 +381,15 @@ pub(crate) async fn upload_image_bytes(
         return Err("profile avatar must be an image".to_string());
     }
     let body = sanitize_image_for_upload(body, &mime)?;
-    do_upload(body, &mime, state, None, None).await
-}
-
-async fn do_upload(
-    body: Vec<u8>,
-    mime: &str,
-    state: &AppState,
-    progress: Option<(tauri::AppHandle, String)>,
-    cancellation: Option<&CancellationToken>,
-) -> Result<BlobDescriptor, String> {
-    let sha256 = hex::encode(Sha256::digest(&body));
-
-    // Video uploads get a 1-hour auth window to survive slow connections;
-    // images use 5 minutes. Must match the server-side max_age_secs values
-    // in process_upload (600s) and process_video_upload (3600s).
-    let expiry_secs = if mime.starts_with("video/") {
-        3600
-    } else {
-        300
-    };
-    let base_url = relay_api_base_url_with_override(state);
-    let auth_event = {
-        let keys = state.signing_keys()?;
-        sign_blossom_upload_auth(&keys, &sha256, expiry_secs, &base_url)?
-    };
-
-    let auth_header = format!(
-        "Nostr {}",
-        URL_SAFE_NO_PAD.encode(auth_event.as_json().as_bytes())
-    );
-    let body = bytes::Bytes::from(body);
-    if let Some((app, progress_id)) = progress.as_ref() {
-        emit_media_upload_phase(app, Some(progress_id.as_str()), "uploading");
-    }
-    let mut resp = send_upload_attempt(
+    do_upload(
+        body,
+        &mime,
         state,
-        UploadAttempt {
-            url: format!("{base_url}/upload"),
-            auth_header: &auth_header,
-            mime,
-            sha256: &sha256,
-            body: body.clone(),
-            progress: progress.as_ref(),
-            cancellation,
-        },
+        MediaGovernanceContext::default(),
+        None,
+        None,
     )
-    .await?;
-    if should_retry_legacy_upload(resp.status()) {
-        resp = send_upload_attempt(
-            state,
-            UploadAttempt {
-                url: format!("{base_url}/media/upload"),
-                auth_header: &auth_header,
-                mime,
-                sha256: &sha256,
-                body,
-                progress: progress.as_ref(),
-                cancellation,
-            },
-        )
-        .await?;
-    }
-
-    if !resp.status().is_success() {
-        return Err(relay_error_message(resp).await);
-    }
-
-    parse_json_response::<BlobDescriptor>(resp).await
+    .await
 }
 
 // ── Commands ─────────────────────────────────────────────────────────────────
@@ -521,7 +427,15 @@ pub async fn upload_media(
 
     let mime = detect_and_validate_mime(&body)?;
     let body = sanitize_image_for_upload(body, &mime)?;
-    do_upload(body, &mime, &state, None, None).await
+    do_upload(
+        body,
+        &mime,
+        &state,
+        MediaGovernanceContext::default(),
+        None,
+        None,
+    )
+    .await
 }
 
 /// Read a picked path through the TOCTOU-safe pipeline (fd pin → sniff →
@@ -535,6 +449,7 @@ async fn process_picked_path(
     path: std::path::PathBuf,
     state: &AppState,
     images_only: bool,
+    channel_id: Option<&str>,
     progress: Option<(tauri::AppHandle, String)>,
 ) -> Result<BlobDescriptor, String> {
     // Pin the inode by opening the fd BEFORE spawn_blocking. This prevents a
@@ -600,20 +515,45 @@ async fn process_picked_path(
         return Err("Please choose an image file.".to_string());
     }
 
+    let display_filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(sanitize_filename);
+
     // Upload video first, then poster (best-effort). If poster upload fails,
     // the video descriptor is returned without an image field.
-    let mut descriptor = do_upload(body, &mime, state, progress, None).await?;
+    let mut descriptor = do_upload(
+        body,
+        &mime,
+        state,
+        MediaGovernanceContext {
+            channel_id,
+            display_filename: display_filename.as_deref(),
+        },
+        progress,
+        None,
+    )
+    .await?;
     if let Some(poster) = poster_bytes {
-        match do_upload(poster, "image/jpeg", state, None, None).await {
+        match do_upload(
+            poster,
+            "image/jpeg",
+            state,
+            MediaGovernanceContext {
+                channel_id,
+                display_filename: Some("video-poster.jpg"),
+            },
+            None,
+            None,
+        )
+        .await
+        {
             Ok(poster_desc) => descriptor.image = Some(poster_desc.url),
             Err(e) => eprintln!("buzz-desktop: poster upload failed (non-fatal): {e}"),
         }
     }
 
-    descriptor.filename = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(sanitize_filename);
+    descriptor.filename = display_filename;
 
     Ok(descriptor)
 }
@@ -638,6 +578,7 @@ async fn process_picked_path(
 pub async fn pick_and_upload_media(
     app: tauri::AppHandle,
     progress_id: Option<String>,
+    channel_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<BlobDescriptor>, String> {
     use tauri_plugin_dialog::DialogExt;
@@ -658,7 +599,8 @@ pub async fn pick_and_upload_media(
     for file_path in file_paths {
         let path = file_path.as_path().ok_or("invalid path")?.to_path_buf();
         let progress = progress_id.clone().map(|id| (app.clone(), id));
-        let descriptor = process_picked_path(path, &state, false, progress).await?;
+        let descriptor =
+            process_picked_path(path, &state, false, channel_id.as_deref(), progress).await?;
         descriptors.push(descriptor);
     }
 
@@ -699,13 +641,14 @@ pub async fn pick_and_upload_image(
     };
 
     let path = file_path.as_path().ok_or("invalid path")?.to_path_buf();
-    let descriptor = process_picked_path(path, &state, true, None).await?;
+    let descriptor = process_picked_path(path, &state, true, None, None).await?;
     Ok(Some(descriptor))
 }
 
 pub(super) async fn upload_media_bytes_inner(
     data: Vec<u8>,
     filename: Option<String>,
+    channel_id: Option<String>,
     progress_id: Option<String>,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -774,23 +717,47 @@ pub(super) async fn upload_media_bytes_inner(
 
     let mime = detect_and_validate_mime(&body)?;
     let body = sanitize_image_for_upload(body, &mime)?;
+    let display_filename = filename.as_deref().map(sanitize_filename);
 
     // Upload video first, then poster (best-effort).
     let progress = progress_id.as_ref().map(|id| (app.clone(), id.clone()));
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         return Err("upload cancelled".to_string());
     }
-    let mut descriptor = do_upload(body, &mime, &state, progress, cancellation).await?;
+    let mut descriptor = do_upload(
+        body,
+        &mime,
+        &state,
+        MediaGovernanceContext {
+            channel_id: channel_id.as_deref(),
+            display_filename: display_filename.as_deref(),
+        },
+        progress,
+        cancellation,
+    )
+    .await?;
 
     emit_media_upload_phase(&app, progress_id.as_deref(), "finishing");
     if let Some(poster) = poster_bytes {
-        match do_upload(poster, "image/jpeg", &state, None, cancellation).await {
+        match do_upload(
+            poster,
+            "image/jpeg",
+            &state,
+            MediaGovernanceContext {
+                channel_id: channel_id.as_deref(),
+                display_filename: Some("video-poster.jpg"),
+            },
+            None,
+            cancellation,
+        )
+        .await
+        {
             Ok(poster_desc) => descriptor.image = Some(poster_desc.url),
             Err(e) => eprintln!("buzz-desktop: poster upload failed (non-fatal): {e}"),
         }
     }
 
-    descriptor.filename = filename.as_deref().map(sanitize_filename);
+    descriptor.filename = display_filename;
 
     Ok(descriptor)
 }
@@ -966,20 +933,6 @@ mod tests {
         webp.extend_from_slice(&0u32.to_le_bytes());
         assert!(is_animated_image(&webp, "image/webp"));
         assert!(sanitize_image_for_upload(webp, "image/webp").is_ok());
-    }
-
-    #[test]
-    fn test_legacy_upload_retry_statuses_are_narrow() {
-        assert!(should_retry_legacy_upload(reqwest::StatusCode::NOT_FOUND));
-        assert!(should_retry_legacy_upload(
-            reqwest::StatusCode::METHOD_NOT_ALLOWED
-        ));
-        assert!(!should_retry_legacy_upload(
-            reqwest::StatusCode::UNPROCESSABLE_ENTITY
-        ));
-        assert!(!should_retry_legacy_upload(
-            reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE
-        ));
     }
 
     #[test]

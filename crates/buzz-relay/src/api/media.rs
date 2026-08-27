@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::header;
 use axum::{
-    extract::{FromRequestParts, Path, State},
+    extract::{FromRequestParts, Path, RawQuery, State},
     http::{request::Parts, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -20,7 +20,13 @@ use base64::Engine;
 use buzz_audit::{AuditAction, NewAuditEntry};
 use buzz_core::tenant::TenantContext;
 use buzz_media::{BlobDescriptor, MediaError, UploadAttribution, UploadNetworkInfo};
-use buzz_provider::{AuthMechanism, Operation, ResourceKind};
+use buzz_provider::{
+    AuthMechanism, GovernedMediaObject, MediaAccessDecision, MediaFilename, MediaObjectId,
+    MediaReadDecision, MediaReadRequest, MediaResolveRequest, MediaType, MediaUploadDecision,
+    MediaUploadRequest, Operation, RequestContext, ResolvedPrincipal, ResourceDescriptor,
+    ResourceKind,
+};
+use sha2::{Digest, Sha256};
 
 use crate::provider_gate::{
     authenticate_principal, correlation_from_event, gate_operation, named_resource,
@@ -42,6 +48,12 @@ pub(crate) struct AuthenticatedUpload {
     /// door in `bridge.rs`. Server-resolved, never client-supplied.
     tenant: TenantContext,
     route_mode: UploadRouteMode,
+    provider_context: RequestContext,
+    principal: ResolvedPrincipal,
+    resource: ResourceDescriptor,
+    allowed: crate::provider_gate::AllowedDecision,
+    claimed_hash: [u8; 32],
+    display_filename: Option<MediaFilename>,
     _upload_permit: UploadPermit,
 }
 
@@ -64,9 +76,76 @@ fn upload_route_mode(path: &str) -> Result<UploadRouteMode, MediaError> {
     }
 }
 
+fn governed_upload_channel(headers: &HeaderMap) -> Result<uuid::Uuid, MediaError> {
+    headers
+        .get(GOVERNED_MEDIA_CHANNEL_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| uuid::Uuid::parse_str(value).ok())
+        .ok_or(MediaError::InsufficientScope)
+}
+
+fn governed_display_filename(headers: &HeaderMap) -> Result<Option<MediaFilename>, MediaError> {
+    let Some(encoded) = headers
+        .get(GOVERNED_MEDIA_FILENAME_HEADER)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return Ok(None);
+    };
+    if encoded.is_empty() || encoded.len() > 1_024 {
+        return Err(MediaError::Unauthorized);
+    }
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| MediaError::Unauthorized)?;
+    let filename = String::from_utf8(bytes).map_err(|_| MediaError::Unauthorized)?;
+    if filename != filename.trim() || filename.chars().any(char::is_control) {
+        return Err(MediaError::Unauthorized);
+    }
+    MediaFilename::new(filename)
+        .map(Some)
+        .map_err(|_| MediaError::Unauthorized)
+}
+
+fn governed_object_locator(
+    raw_query: Option<&str>,
+    required: bool,
+) -> Result<Option<MediaObjectId>, MediaError> {
+    if !required {
+        return Ok(None);
+    }
+    let raw_query = raw_query
+        .filter(|query| !query.is_empty() && query.len() <= 512)
+        .ok_or(MediaError::NotFound)?;
+    let mut object = None;
+    for (name, value) in url::form_urlencoded::parse(raw_query.as_bytes()) {
+        if name != GOVERNED_MEDIA_OBJECT_QUERY || object.is_some() {
+            return Err(MediaError::NotFound);
+        }
+        object = Some(MediaObjectId::new(value.into_owned()).map_err(|_| MediaError::NotFound)?);
+    }
+    object.map(Some).ok_or(MediaError::NotFound)
+}
+
+fn media_hash(sha256_ext: &str) -> Result<[u8; 32], MediaError> {
+    let hash = sha256_ext.split('.').next().ok_or(MediaError::NotFound)?;
+    hex::decode(hash)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or(MediaError::NotFound)
+}
+
 struct MediaReadAuth {
     tenant: TenantContext,
+    provider_context: RequestContext,
+    principal: ResolvedPrincipal,
+    resource: ResourceDescriptor,
+    allowed: crate::provider_gate::AllowedDecision,
+    object: Option<GovernedMediaObject>,
 }
+
+const GOVERNED_MEDIA_CHANNEL_HEADER: &str = "x-buzz-media-channel-id";
+const GOVERNED_MEDIA_FILENAME_HEADER: &str = "x-buzz-media-filename";
+const GOVERNED_MEDIA_OBJECT_QUERY: &str = "object";
 
 const MEDIA_UPLOAD_RATE_WINDOW: Duration = Duration::from_secs(60);
 
@@ -217,6 +296,21 @@ impl FromRequestParts<Arc<AppState>> for AuthenticatedUpload {
         if !has_matching_x {
             return Err(MediaError::HashMismatch);
         }
+        let claimed_hash_bytes = hex::decode(claimed_hash)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or(MediaError::HashMismatch)?;
+        let governed_media = state.providers.media_lifecycle.is_some();
+        let channel_id = if governed_media {
+            Some(governed_upload_channel(headers)?)
+        } else {
+            None
+        };
+        let display_filename = if governed_media {
+            governed_display_filename(headers)?
+        } else {
+            None
+        };
 
         let correlation_id = correlation_from_event(&auth_event);
         let principal = resolve_http_principal(
@@ -243,20 +337,23 @@ impl FromRequestParts<Arc<AppState>> for AuthenticatedUpload {
             &provider_context,
             ResourceKind::Media,
             format!("media:{claimed_hash}"),
-            None,
+            channel_id,
         )
         .map_err(provider_media_error)?;
-        gate_operation(
+        let allowed = gate_operation(
             state,
-            provider_context,
-            principal,
+            provider_context.clone(),
+            principal.clone(),
             Operation::MediaWrite,
-            resource,
+            resource.clone(),
             Some(auth_event.id.to_bytes()),
             "media_write_allowed",
         )
         .await
         .map_err(provider_media_error)?;
+        if governed_media && allowed.resource_projection.is_none() {
+            return Err(MediaError::ServiceUnavailable);
+        }
 
         // 5. Relay membership gate (NIP-43). Blossom auth proves the signer
         // authorized this exact upload hash for this server; NIP-43 answers
@@ -290,6 +387,12 @@ impl FromRequestParts<Arc<AppState>> for AuthenticatedUpload {
             auth_event,
             tenant,
             route_mode,
+            provider_context,
+            principal,
+            resource,
+            allowed,
+            claimed_hash: claimed_hash_bytes,
+            display_filename,
             _upload_permit: upload_permit,
         })
     }
@@ -354,6 +457,164 @@ fn serving_lease_lost(error: anyhow::Error) -> MediaError {
     MediaError::ServiceUnavailable
 }
 
+struct ValidatedGovernedUpload {
+    media_type: String,
+    extension: String,
+}
+
+async fn validate_governed_upload(
+    bytes: Arc<[u8]>,
+    config: buzz_media::MediaConfig,
+) -> Result<ValidatedGovernedUpload, MediaError> {
+    tokio::task::spawn_blocking(move || {
+        if should_stream_as_video(&bytes[..bytes.len().min(4096)]) {
+            use std::io::Write;
+
+            let mut file = tempfile::NamedTempFile::new()
+                .map_err(|error| MediaError::Io(error.to_string()))?;
+            file.write_all(&bytes)
+                .map_err(|error| MediaError::Io(error.to_string()))?;
+            buzz_media::validate_video_file(file.path(), &config)?;
+            return Ok(ValidatedGovernedUpload {
+                media_type: "video/mp4".to_string(),
+                extension: "mp4".to_string(),
+            });
+        }
+
+        let sniffed = infer::get(&bytes);
+        if sniffed.is_some_and(|kind| kind.mime_type().starts_with("image/")) {
+            let media_type = buzz_media::validation::validate_content(&bytes, &config)?;
+            let extension = buzz_media::validation::mime_to_ext(&media_type).to_string();
+            return Ok(ValidatedGovernedUpload {
+                media_type,
+                extension,
+            });
+        }
+
+        let (media_type, _extension) =
+            buzz_media::validation::validate_file_content(&bytes, &config)?;
+        Ok(ValidatedGovernedUpload {
+            media_type,
+            extension: "bin".to_string(),
+        })
+    })
+    .await
+    .map_err(|_| MediaError::Internal)?
+}
+
+async fn upload_governed_blob(
+    state: &AppState,
+    auth: AuthenticatedUpload,
+    body: axum::body::Body,
+) -> Result<Json<BlobDescriptor>, MediaError> {
+    let lifecycle = state
+        .providers
+        .media_lifecycle
+        .as_ref()
+        .ok_or(MediaError::ServiceUnavailable)?;
+    let max = lifecycle.max_upload_bytes();
+    let max_usize = usize::try_from(max).map_err(|_| MediaError::ServiceUnavailable)?;
+    let bytes = axum::body::to_bytes(body, max_usize)
+        .await
+        .map_err(|_| MediaError::FileTooLarge { size: 0, max })?;
+    if bytes.is_empty() {
+        return Err(MediaError::UnknownContentType);
+    }
+    let actual_hash: [u8; 32] = Sha256::digest(&bytes).into();
+    if actual_hash != auth.claimed_hash {
+        return Err(MediaError::HashMismatch);
+    }
+    let bytes: Arc<[u8]> = Arc::from(bytes.to_vec());
+    let validated =
+        validate_governed_upload(Arc::clone(&bytes), state.config.media.clone()).await?;
+    if auth.route_mode == UploadRouteMode::LegacyMedia
+        && !validated.media_type.starts_with("image/")
+        && !validated.media_type.starts_with("video/")
+    {
+        return Err(MediaError::DisallowedContentType(validated.media_type));
+    }
+    let auth_window = if validated.media_type.starts_with("video/") {
+        3600
+    } else {
+        600
+    };
+    buzz_media::auth::verify_blossom_auth_event(
+        &auth.auth_event,
+        Some(auth.tenant.host()),
+        auth_window,
+    )?;
+
+    let display_filename = match auth.display_filename {
+        Some(filename) => filename,
+        None => MediaFilename::new(format!("upload.{}", validated.extension))
+            .map_err(|_| MediaError::Internal)?,
+    };
+    let media_type =
+        MediaType::new(validated.media_type.clone()).map_err(|_| MediaError::ServiceUnavailable)?;
+    let expected_channel_id = auth
+        .resource
+        .channel_id
+        .ok_or(MediaError::ServiceUnavailable)?;
+    let expected_content_length = bytes.len() as u64;
+    let expected_filename = display_filename.clone();
+    let resource_projection = auth
+        .allowed
+        .resource_projection
+        .clone()
+        .ok_or(MediaError::ServiceUnavailable)?;
+    let decision = lifecycle
+        .upload(&MediaUploadRequest {
+            context: auth.provider_context,
+            principal: auth.principal,
+            resource: auth.resource,
+            authorization_decision_id: auth.allowed.decision_id,
+            resource_projection,
+            content_sha256: actual_hash,
+            bytes,
+            media_type,
+            display_filename,
+        })
+        .await
+        .map_err(|_| MediaError::ServiceUnavailable)?;
+    let object = match decision {
+        MediaUploadDecision::Released(object) => object,
+        MediaUploadDecision::Rejected { .. } => return Err(MediaError::InsufficientScope),
+    };
+    object
+        .validate_version()
+        .map_err(|_| MediaError::ServiceUnavailable)?;
+    if object.channel_id != expected_channel_id
+        || object.content_sha256 != actual_hash
+        || object.content_length != expected_content_length
+        || object.media_type.as_str() != validated.media_type
+        || object.display_filename != expected_filename
+    {
+        return Err(MediaError::ServiceUnavailable);
+    }
+    let base = media_base_url_for_tenant(&state.config.relay_url, auth.tenant.host());
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair(GOVERNED_MEDIA_OBJECT_QUERY, object.object_id.as_str())
+        .finish();
+    let descriptor = BlobDescriptor {
+        url: format!(
+            "{base}/{}.{}?{query}",
+            hex::encode(object.content_sha256),
+            validated.extension
+        ),
+        sha256: hex::encode(object.content_sha256),
+        size: object.content_length,
+        mime_type: object.media_type.as_str().to_owned(),
+        uploaded: object.uploaded_at_unix_ms / 1_000,
+        dim: None,
+        blurhash: None,
+        thumb: None,
+        duration: None,
+    };
+    metrics::counter!("buzz_media_governed_operations_total", "operation" => "upload", "outcome" => "released")
+        .increment(1);
+    Ok(Json(descriptor))
+}
+
 /// PUT `/upload` or the temporary media-only `/media/upload` alias.
 ///
 /// Auth is validated via the [`AuthenticatedUpload`] extractor BEFORE the body
@@ -379,6 +640,19 @@ pub async fn upload_blob(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Result<Json<BlobDescriptor>, MediaError> {
+    if state.providers.media_lifecycle.is_some() {
+        let serving_write = buzz_deletion::acquire_serving_write(
+            &state.db,
+            auth.tenant.community(),
+            "governed_media_upload",
+        )
+        .await
+        .map_err(serving_write_error)?;
+        return serving_write
+            .protect(upload_governed_blob(&state, auth, body))
+            .await
+            .map_err(serving_lease_lost)?;
+    }
     let attribution = upload_attribution(&state, &auth, &headers).await;
 
     let serving_write =
@@ -584,6 +858,7 @@ async fn authenticate_media_read(
     state: &AppState,
     headers: &HeaderMap,
     sha256_ext: &str,
+    object_id: Option<MediaObjectId>,
 ) -> Result<MediaReadAuth, MediaError> {
     let tenant = bind_media_read_tenant(state, headers).await?;
 
@@ -612,24 +887,49 @@ async fn authenticate_media_read(
     )
     .await
     .map_err(provider_media_error)?;
+    let object = match state.providers.media_lifecycle.as_ref() {
+        Some(lifecycle) => {
+            let object_id = object_id.ok_or(MediaError::NotFound)?;
+            let object = lifecycle
+                .resolve(&MediaResolveRequest {
+                    context: provider_context.clone(),
+                    content_sha256: media_hash(sha256_ext)?,
+                    object_id,
+                })
+                .await
+                .map_err(|_| MediaError::ServiceUnavailable)?
+                .ok_or(MediaError::NotFound)?;
+            object
+                .validate_version()
+                .map_err(|_| MediaError::ServiceUnavailable)?;
+            if !governed_media_path_matches(sha256_ext, &object) {
+                return Err(MediaError::NotFound);
+            }
+            Some(object)
+        }
+        None => None,
+    };
     let resource = named_resource(
         &provider_context,
         ResourceKind::Media,
         format!("media:{sha256}"),
-        None,
+        object.as_ref().map(|object| object.channel_id),
     )
     .map_err(provider_media_error)?;
-    gate_operation(
+    let allowed = gate_operation(
         state,
-        provider_context,
-        principal,
+        provider_context.clone(),
+        principal.clone(),
         Operation::MediaRead,
-        resource,
+        resource.clone(),
         Some(auth_event.id.to_bytes()),
         "media_read_allowed",
     )
     .await
     .map_err(provider_media_error)?;
+    if object.is_some() && allowed.resource_projection.is_none() {
+        return Err(MediaError::ServiceUnavailable);
+    }
 
     let auth_tag = headers.get("x-auth-tag").and_then(|v| v.to_str().ok());
     crate::api::relay_members::enforce_relay_membership(
@@ -641,7 +941,28 @@ async fn authenticate_media_read(
     .await
     .map_err(|_| MediaError::RelayMembershipRequired)?;
 
-    Ok(MediaReadAuth { tenant })
+    Ok(MediaReadAuth {
+        tenant,
+        provider_context,
+        principal,
+        resource,
+        allowed,
+        object,
+    })
+}
+
+fn governed_media_path_matches(path: &str, object: &GovernedMediaObject) -> bool {
+    if path.ends_with(".thumb.jpg") {
+        return false;
+    }
+    let mut parts = path.split('.');
+    let hash = parts.next().unwrap_or_default();
+    let extension = parts.next();
+    if parts.next().is_some() || hash != hex::encode(object.content_sha256) {
+        return false;
+    }
+    let expected_extension = buzz_media::validation::mime_to_ext(object.media_type.as_str());
+    extension.is_none_or(|extension| extension == expected_extension)
 }
 
 fn blob_cache_control() -> &'static str {
@@ -712,6 +1033,98 @@ fn validate_media_path(sha256_ext: &str) -> Result<(), MediaError> {
 /// additional range requests.
 const MAX_RANGE_CHUNK: u64 = 16 * 1024 * 1024;
 
+fn governed_media_read_request(auth: &MediaReadAuth) -> Result<MediaReadRequest, MediaError> {
+    Ok(MediaReadRequest {
+        context: auth.provider_context.clone(),
+        principal: auth.principal.clone(),
+        resource: auth.resource.clone(),
+        authorization_decision_id: auth.allowed.decision_id.clone(),
+        resource_projection: auth
+            .allowed
+            .resource_projection
+            .clone()
+            .ok_or(MediaError::ServiceUnavailable)?,
+        object: auth.object.clone().ok_or(MediaError::NotFound)?,
+    })
+}
+
+fn governed_media_response(
+    object: &GovernedMediaObject,
+    bytes: Arc<[u8]>,
+    headers: &HeaderMap,
+) -> Result<Response, MediaError> {
+    if bytes.len() as u64 != object.content_length
+        || <[u8; 32]>::from(Sha256::digest(bytes.as_ref())) != object.content_sha256
+    {
+        return Err(MediaError::ServiceUnavailable);
+    }
+    let content_type = object.media_type.as_str();
+    let disposition = if buzz_media::serve_inline(content_type) {
+        "inline"
+    } else {
+        "attachment"
+    };
+    let total = object.content_length;
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.contains(','));
+    let response = match range {
+        None => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CONTENT_LENGTH, total.to_string())
+            .header(header::CONTENT_DISPOSITION, disposition)
+            .header(header::CACHE_CONTROL, "private, no-store")
+            .header(header::CONTENT_SECURITY_POLICY, "default-src 'none'")
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .header("cross-origin-resource-policy", "same-origin")
+            .header(header::ACCEPT_RANGES, "bytes")
+            .body(axum::body::Body::from(bytes.to_vec()))
+            .map_err(|_| MediaError::Internal)?,
+        Some(range) => match parse_byte_range(range, total) {
+            Some((start, _)) if start >= total => Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+                .body(axum::body::Body::empty())
+                .map_err(|_| MediaError::Internal)?,
+            Some((start, end)) => {
+                let end = end
+                    .min(start.saturating_add(MAX_RANGE_CHUNK - 1))
+                    .min(total.saturating_sub(1));
+                let start_index = usize::try_from(start).map_err(|_| MediaError::Internal)?;
+                let end_index = usize::try_from(end).map_err(|_| MediaError::Internal)?;
+                let chunk = bytes
+                    .get(start_index..=end_index)
+                    .ok_or(MediaError::Internal)?
+                    .to_vec();
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_TYPE, content_type)
+                    .header(
+                        header::CONTENT_RANGE,
+                        format!("bytes {start}-{end}/{total}"),
+                    )
+                    .header(header::CONTENT_LENGTH, chunk.len().to_string())
+                    .header(header::CONTENT_DISPOSITION, disposition)
+                    .header(header::CACHE_CONTROL, "private, no-store")
+                    .header(header::CONTENT_SECURITY_POLICY, "default-src 'none'")
+                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                    .header("cross-origin-resource-policy", "same-origin")
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .body(axum::body::Body::from(chunk))
+                    .map_err(|_| MediaError::Internal)?
+            }
+            None => Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+                .body(axum::body::Body::empty())
+                .map_err(|_| MediaError::Internal)?,
+        },
+    };
+    Ok(response)
+}
+
 /// GET /media/{sha256_ext} — Blossom BUD-01 serve blob, with HTTP 206 range support.
 ///
 /// `sha256_ext` is either:
@@ -730,10 +1143,29 @@ const MAX_RANGE_CHUNK: u64 = 16 * 1024 * 1024;
 pub async fn get_blob(
     State(state): State<Arc<AppState>>,
     Path(sha256_ext): Path<String>,
+    RawQuery(raw_query): RawQuery,
     req_headers: HeaderMap,
 ) -> Result<Response, MediaError> {
     validate_media_path(&sha256_ext)?;
-    let media_auth = authenticate_media_read(&state, &req_headers, &sha256_ext).await?;
+    let locator = governed_object_locator(
+        raw_query.as_deref(),
+        state.providers.media_lifecycle.is_some(),
+    )?;
+    let media_auth = authenticate_media_read(&state, &req_headers, &sha256_ext, locator).await?;
+    if let Some(lifecycle) = state.providers.media_lifecycle.as_ref() {
+        let request = governed_media_read_request(&media_auth)?;
+        return match lifecycle.read(&request).await {
+            Ok(MediaReadDecision::Ready(bytes)) => {
+                metrics::counter!("buzz_media_governed_operations_total", "operation" => "read", "outcome" => "ready")
+                    .increment(1);
+                governed_media_response(&request.object, bytes, &req_headers)
+            }
+            Ok(MediaReadDecision::NotFound | MediaReadDecision::Rejected) => {
+                Err(MediaError::NotFound)
+            }
+            Err(_) => Err(MediaError::ServiceUnavailable),
+        };
+    }
     serve_blob_for_tenant(&state, &media_auth.tenant, &sha256_ext, &req_headers).await
 }
 
@@ -748,6 +1180,9 @@ pub(crate) async fn serve_blob_for_tenant(
     sha256_ext: &str,
     req_headers: &HeaderMap,
 ) -> Result<Response, MediaError> {
+    if state.providers.media_lifecycle.is_some() {
+        return Err(MediaError::NotFound);
+    }
     validate_media_path(sha256_ext)?;
     let cache_control = blob_cache_control();
 
@@ -925,9 +1360,43 @@ pub async fn head_blob(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(sha256_ext): Path<String>,
+    RawQuery(raw_query): RawQuery,
 ) -> Result<Response, MediaError> {
     validate_media_path(&sha256_ext)?;
-    let media_auth = authenticate_media_read(&state, &headers, &sha256_ext).await?;
+    let locator = governed_object_locator(
+        raw_query.as_deref(),
+        state.providers.media_lifecycle.is_some(),
+    )?;
+    let media_auth = authenticate_media_read(&state, &headers, &sha256_ext, locator).await?;
+    if let Some(lifecycle) = state.providers.media_lifecycle.as_ref() {
+        let request = governed_media_read_request(&media_auth)?;
+        return match lifecycle.authorize_read(&request).await {
+            Ok(MediaAccessDecision::Allowed) => {
+                let object = request.object;
+                let disposition = if buzz_media::serve_inline(object.media_type.as_str()) {
+                    "inline"
+                } else {
+                    "attachment"
+                };
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, object.media_type.as_str())
+                    .header(header::CONTENT_LENGTH, object.content_length.to_string())
+                    .header(header::CONTENT_DISPOSITION, disposition)
+                    .header(header::CACHE_CONTROL, "private, no-store")
+                    .header(header::CONTENT_SECURITY_POLICY, "default-src 'none'")
+                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                    .header("cross-origin-resource-policy", "same-origin")
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .body(axum::body::Body::empty())
+                    .map_err(|_| MediaError::Internal)?)
+            }
+            Ok(MediaAccessDecision::NotFound | MediaAccessDecision::Rejected) => {
+                Err(MediaError::NotFound)
+            }
+            Err(_) => Err(MediaError::ServiceUnavailable),
+        };
+    }
     let tenant = media_auth.tenant;
     let cache_control = blob_cache_control();
 
@@ -1082,6 +1551,90 @@ mod tests {
         let bytes = b"\x00\x00\x00\x18ftypPRIV\x00\x00\x00\x00isommp42";
         assert!(infer::get(bytes).is_none());
         assert!(should_stream_as_video(bytes));
+    }
+
+    #[test]
+    fn governed_locator_requires_one_exact_query_parameter() {
+        assert_eq!(
+            governed_object_locator(Some("ignored=yes"), false).unwrap(),
+            None
+        );
+        let object = governed_object_locator(Some("object=allocation-1"), true)
+            .expect("valid locator query")
+            .expect("locator is present");
+        assert_eq!(object.as_str(), "allocation-1");
+        assert!(matches!(
+            governed_object_locator(Some("object=one&object=two"), true),
+            Err(MediaError::NotFound)
+        ));
+        assert!(matches!(
+            governed_object_locator(Some("object=one&extra=value"), true),
+            Err(MediaError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn governed_path_is_bound_to_hash_and_canonical_extension() {
+        let hash = [7; 32];
+        let object = GovernedMediaObject {
+            version: buzz_provider::CONTRACT_VERSION,
+            object_id: MediaObjectId::new("allocation-1").expect("object id"),
+            channel_id: Uuid::new_v4(),
+            content_sha256: hash,
+            content_length: 3,
+            media_type: MediaType::new("application/pdf").expect("media type"),
+            display_filename: MediaFilename::new("report.pdf").expect("filename"),
+            uploaded_at_unix_ms: 1,
+        };
+        let encoded = hex::encode(hash);
+        assert!(governed_media_path_matches(
+            &format!("{encoded}.bin"),
+            &object
+        ));
+        assert!(governed_media_path_matches(&encoded, &object));
+        assert!(!governed_media_path_matches(
+            &format!("{encoded}.pdf"),
+            &object
+        ));
+        assert!(!governed_media_path_matches(
+            &format!("{encoded}.thumb.jpg"),
+            &object
+        ));
+    }
+
+    #[tokio::test]
+    async fn governed_response_is_integrity_checked_private_and_range_bounded() {
+        let bytes: Arc<[u8]> = Arc::from(vec![1_u8, 2, 3]);
+        let object = GovernedMediaObject {
+            version: buzz_provider::CONTRACT_VERSION,
+            object_id: MediaObjectId::new("allocation-1").expect("object id"),
+            channel_id: Uuid::new_v4(),
+            content_sha256: Sha256::digest(bytes.as_ref()).into(),
+            content_length: bytes.len() as u64,
+            media_type: MediaType::new("application/pdf").expect("media type"),
+            display_filename: MediaFilename::new("report.pdf").expect("filename"),
+            uploaded_at_unix_ms: 1,
+        };
+
+        let full = governed_media_response(&object, Arc::clone(&bytes), &HeaderMap::new())
+            .expect("full governed response");
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(full.headers()[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(
+            full.headers()["cross-origin-resource-policy"],
+            "same-origin"
+        );
+
+        let mut range_headers = HeaderMap::new();
+        range_headers.insert(header::RANGE, "bytes=1-2".parse().expect("range"));
+        let range = governed_media_response(&object, bytes, &range_headers)
+            .expect("partial governed response");
+        assert_eq!(range.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(range.headers()[header::CONTENT_RANGE], "bytes 1-2/3");
+        let body = axum::body::to_bytes(range.into_body(), 3)
+            .await
+            .expect("range body");
+        assert_eq!(body.as_ref(), &[2, 3]);
     }
 
     async fn test_state() -> Arc<AppState> {

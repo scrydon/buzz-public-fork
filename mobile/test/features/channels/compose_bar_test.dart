@@ -316,6 +316,7 @@ class _EmptyPhotoLibrary implements PhotoLibrary {
 class _FakeVideoUploadService extends MediaUploadService {
   final XFile video;
   XFile? uploadedVideo;
+  String? uploadedChannelId;
 
   _FakeVideoUploadService(this.video)
     : super(
@@ -331,10 +332,12 @@ class _FakeVideoUploadService extends MediaUploadService {
   @override
   Future<BlobDescriptor> uploadVideo(
     XFile pickedVideo, {
+    String? channelId,
     ValueChanged<double>? onProgress,
     UploadCancellationToken? cancellationToken,
   }) async {
     uploadedVideo = pickedVideo;
+    uploadedChannelId = channelId;
     onProgress?.call(1);
     return const BlobDescriptor(
       url: 'https://relay.example/media/test.mp4',
@@ -4267,6 +4270,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(uploadService.uploadedVideo, same(pickedVideo));
+      expect(uploadService.uploadedChannelId, 'channel-1');
       expect(sentContent, '\n![video](https://relay.example/media/test.mp4)');
     });
   });

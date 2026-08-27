@@ -270,10 +270,25 @@ export function useManagedComposerLinkPreviews(enabled = true) {
   };
 }
 
+/** Resolve and cache composer previews within one destination channel. */
+export function useChannelLinkPreviews(
+  content: string,
+  enabled: boolean,
+  channelId: string | null,
+) {
+  return useComposerLinkPreviews(
+    content,
+    enabled,
+    undefined,
+    channelId ?? undefined,
+  );
+}
+
 export function useComposerLinkPreviews(
   content: string,
   enabled = true,
   liveHrefVersions?: ReadonlyMap<string, number>,
+  channelId?: string,
 ) {
   const [suppressed, setSuppressed] = React.useState(false);
   // Debounce the content that drives resolution so typing a URL character by
@@ -346,9 +361,12 @@ export function useComposerLinkPreviews(
   const [readyTags, setReadyTags] = React.useState<Record<string, string[]>>(
     {},
   );
+  const readyTagsChannelRef = React.useRef(channelId);
+  const readyTagsForChannel: Record<string, string[]> =
+    readyTagsChannelRef.current === channelId ? readyTags : {};
   const readyTagsRef = React.useRef<string[][]>([]);
   const readyTagsByHrefRef = React.useRef(readyTags);
-  readyTagsByHrefRef.current = readyTags;
+  readyTagsByHrefRef.current = readyTagsForChannel;
   const suppressedRef = React.useRef(suppressed);
   suppressedRef.current = suppressed;
   // Track composer incarnations independently from the shared preparation
@@ -363,6 +381,21 @@ export function useComposerLinkPreviews(
     Map<string, "blocked" | "refetching">
   >(new Map());
   const activeHrefsRef = React.useRef(new Set<string>());
+
+  React.useLayoutEffect(() => {
+    if (readyTagsChannelRef.current === channelId) return;
+    readyTagsChannelRef.current = channelId;
+    readyTagsByHrefRef.current = {};
+    readyTagsRef.current = [];
+    suppressedRef.current = false;
+    preparationGenerationRef.current.clear();
+    committedLiveHrefsRef.current.clear();
+    committedLiveHrefVersionsRef.current.clear();
+    reenteringHrefsRef.current.clear();
+    setReadyTags({});
+    setSuppressed(false);
+  }, [channelId]);
+
   const reenteredLiveHrefs = liveCandidates.filter((href) => {
     const version = liveHrefVersions?.get(href);
     return version === undefined
@@ -405,7 +438,7 @@ export function useComposerLinkPreviews(
         href,
         (preparationGenerationRef.current.get(href) ?? 0) + 1,
       );
-      invalidateLinkPreviewPreparation(href);
+      invalidateLinkPreviewPreparation(href, channelId);
     }
     const drop = new Set(staleReenteredHrefs);
     setReadyTags((current) => {
@@ -451,12 +484,14 @@ export function useComposerLinkPreviews(
         if (phase === "blocked") continue;
         reenteringHrefsRef.current.delete(preview.href);
       }
-      if (!preview.snapshotReady || readyTags[preview.href]) continue;
+      if (!preview.snapshotReady || readyTagsForChannel[preview.href]) continue;
       const generation =
         preparationGenerationRef.current.get(preview.href) ?? 0;
-      void prepareLinkPreview(preview).then((tag) => {
+      const preparationChannelId = channelId;
+      void prepareLinkPreview(preview, channelId).then((tag) => {
         if (
           !tag ||
+          readyTagsChannelRef.current !== preparationChannelId ||
           suppressedRef.current ||
           !activeHrefsRef.current.has(preview.href) ||
           reenteringHrefsRef.current.has(preview.href) ||
@@ -472,13 +507,13 @@ export function useComposerLinkPreviews(
         setReadyTags((current) => ({ ...current, [preview.href]: tag }));
       });
     }
-  }, [previews, readyTags]);
+  }, [channelId, previews, readyTagsForChannel]);
 
   readyTagsRef.current = suppressed
     ? [["link-preview", "none"]]
     : candidates.flatMap((candidate) =>
-        readyTags[candidate.href] && !isHrefReentering(candidate.href)
-          ? [readyTags[candidate.href]]
+        readyTagsForChannel[candidate.href] && !isHrefReentering(candidate.href)
+          ? [readyTagsForChannel[candidate.href]]
           : [],
       );
   // Expose speculative preparation state for card treatment and tests. It no
@@ -491,7 +526,7 @@ export function useComposerLinkPreviews(
         !preview.href.startsWith("buzz://") &&
         (preview.imageState === "pending" ||
           isHrefReentering(preview.href) ||
-          (preview.snapshotReady && !readyTags[preview.href])),
+          (preview.snapshotReady && !readyTagsForChannel[preview.href])),
     );
   // Include live candidates not reached by the debounce yet so the composer
   // accurately reports whether its visible generation is still catching up.
@@ -500,7 +535,7 @@ export function useComposerLinkPreviews(
     liveCandidates.some(
       (href) =>
         !href.startsWith("buzz://") &&
-        !readyTags[href] &&
+        !readyTagsForChannel[href] &&
         !candidates.some((candidate) => candidate.href === href),
     );
   const hasPendingSnapshots =
@@ -524,7 +559,7 @@ export function useComposerLinkPreviews(
             key={preview.href}
             onSuppress={hideAll}
             preview={preview}
-            tagReady={Boolean(readyTags[preview.href])}
+            tagReady={Boolean(readyTagsForChannel[preview.href])}
           />
         ))}
       </AttachmentGroup>

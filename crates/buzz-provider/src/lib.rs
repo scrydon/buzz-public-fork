@@ -26,5 +26,6 @@ pub use defaults::{
 pub use error::{ProviderError, ProviderResult};
 pub use traits::{
     AgentDispatchProvider, AuthorizationProvider, ComplianceRecorder, ContentAdmissionProvider,
-    InternalEventPublicationProvider, PrincipalResolver, RevocationProvider,
+    InternalEventPublicationProvider, MediaLifecycleProvider, PrincipalResolver,
+    RevocationProvider,
 };

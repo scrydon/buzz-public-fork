@@ -154,17 +154,15 @@ async fn main() -> anyhow::Result<()> {
         anyhow::anyhow!("Configuration error: {e}")
     })?;
     let relay_keypair = relay_keypair_from_config(config.relay_private_key.as_deref())?;
-    let scrydon_providers = match buzz_provider_scrydon::ScrydonProviderConfig::from_env()
+    let scrydon_provider_config = match buzz_provider_scrydon::ScrydonProviderConfig::from_env()
         .map_err(|error| anyhow::anyhow!("Scrydon provider configuration failed: {error}"))?
     {
         Some(provider_config) => {
-            let providers = buzz_provider_scrydon::provider_set(provider_config)
-                .map_err(|error| anyhow::anyhow!("Scrydon provider startup failed: {error}"))?;
             info!(
                 provider_profile = "scrydon",
                 "Buzz provider profile selected"
             );
-            Some(providers)
+            Some(provider_config)
         }
         None => {
             info!(provider_profile = "stock", "Buzz provider profile selected");
@@ -224,6 +222,33 @@ async fn main() -> anyhow::Result<()> {
     } else {
         info!("Skipping database migrations because BUZZ_AUTO_MIGRATE is not enabled");
     }
+
+    let scrydon_providers = match scrydon_provider_config {
+        Some(provider_config) => {
+            if auto_migrate {
+                db.run_additive_extension_migration(
+                    buzz_provider_scrydon::GOVERNED_MEDIA_MIGRATION_SQL,
+                )
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!("Scrydon governed media migration failed: {error}")
+                })?;
+            }
+            let media = buzz_provider_scrydon::ScrydonMediaLifecycle::new(
+                db.extension_writer_pool(),
+                provider_config.clone(),
+            )
+            .map_err(|error| anyhow::anyhow!("Scrydon governed media startup failed: {error}"))?;
+            media.verify_schema().await.map_err(|error| {
+                anyhow::anyhow!("Scrydon governed media schema verification failed: {error}")
+            })?;
+            let providers = buzz_provider_scrydon::provider_set(provider_config)
+                .map_err(|error| anyhow::anyhow!("Scrydon provider startup failed: {error}"))?
+                .with_media_lifecycle(Arc::new(media));
+            Some(providers)
+        }
+        None => None,
+    };
 
     let scrydon_evidence = match scrydon_providers.as_ref() {
         Some(providers) => Some(

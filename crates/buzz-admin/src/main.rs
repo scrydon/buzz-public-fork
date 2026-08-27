@@ -151,6 +151,14 @@ async fn run(cli: Cli) -> Result<i32> {
         Command::Migrate => {
             let db = connect_db().await?;
             db.migrate().await?;
+            if std::env::var("BUZZ_PROVIDER_PROFILE").as_deref() == Ok("scrydon") {
+                for migration in [
+                    buzz_provider_scrydon::EVIDENCE_OUTBOX_MIGRATION_SQL,
+                    buzz_provider_scrydon::GOVERNED_MEDIA_MIGRATION_SQL,
+                ] {
+                    db.run_additive_extension_migration(migration).await?;
+                }
+            }
             println!("Database migrations complete.");
             Ok(0)
         }

@@ -3,7 +3,7 @@ import { toast } from "sonner";
 import { Hash, LogIn } from "lucide-react";
 import { AnimatePresence } from "motion/react";
 import { useAppNavigation } from "@/app/navigation/useAppNavigation";
-import { useMediaUpload } from "@/features/messages/lib/useMediaUpload";
+import { useDeferredMediaUpload } from "@/features/messages/lib/useMediaUpload";
 import { ComposerDockBackdrop } from "@/features/messages/ui/ComposerDockBackdrop";
 import { ComposerUploadProgressOverlay } from "@/features/messages/ui/ComposerUploadProgressOverlay";
 import { MessageComposer } from "@/features/messages/ui/MessageComposer";
@@ -178,7 +178,7 @@ export const ChannelPane = React.memo(function ChannelPane({
     activeChannel,
     currentPubkey,
   );
-  const mainComposerMedia = useMediaUpload({ deferUploadsUntilSend: true });
+  const mainComposerMedia = useDeferredMediaUpload(activeChannel?.id);
   const searchHighlightProps = useSearchHighlightProps(
     targetSearchMessageId,
     targetSearchQuery,

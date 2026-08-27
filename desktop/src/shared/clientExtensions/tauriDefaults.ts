@@ -99,12 +99,15 @@ const tauriRelayBridge: RelayBridge = {
       },
     };
   },
-  async uploadMediaFile({ file, progressId, signal, onDispatch }) {
+  async uploadMediaFile({ file, channelId, progressId, signal, onDispatch }) {
     const headers: Record<string, string> = {
       "x-buzz-filename": encodeRawIpcHeader(file.name),
     };
     if (progressId) {
       headers["x-buzz-progress-id"] = encodeRawIpcHeader(progressId);
+    }
+    if (channelId) {
+      headers["x-buzz-channel-id"] = encodeRawIpcHeader(channelId);
     }
     if (signal?.aborted) throw new Error("upload cancelled");
     const bytes = new Uint8Array(await file.arrayBuffer());

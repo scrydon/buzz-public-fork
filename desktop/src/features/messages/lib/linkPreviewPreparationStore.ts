@@ -84,6 +84,7 @@ async function uploadDataUrl(
   dataUrl: string | null | undefined,
   filename: string,
   signal: AbortSignal,
+  channelId?: string,
 ): Promise<{ failed: boolean; sha256: string; url: string }> {
   const bytes = dataUrlBytes(dataUrl);
   if (!bytes) return { failed: false, sha256: "", url: "" };
@@ -96,7 +97,12 @@ async function uploadDataUrl(
   };
   signal.addEventListener("abort", cancel, { once: true });
   try {
-    const uploaded = await uploadMediaBytes([...bytes], filename, progressId);
+    const uploaded = await uploadMediaBytes(
+      [...bytes],
+      filename,
+      progressId,
+      channelId,
+    );
     if (signal.aborted) return { failed: true, sha256: "", url: "" };
     return { failed: false, sha256: uploaded.sha256, url: uploaded.url };
   } catch {
@@ -112,6 +118,7 @@ async function buildSnapshot(
   candidate: SupportedLinkPreview,
   signal: AbortSignal,
   onMetadataReady: (tag: string[]) => void,
+  channelId?: string,
 ): Promise<string[] | null> {
   const metadata = await loadLinkPreviewMetadata(candidate.href);
   if (signal.aborted || !metadata) return null;
@@ -130,8 +137,18 @@ async function buildSnapshot(
   if (!fallbackTag || signal.aborted) return null;
   onMetadataReady(fallbackTag);
   const [image, favicon] = await Promise.all([
-    uploadDataUrl(preview.imageDataUrl, "link-preview-image.png", signal),
-    uploadDataUrl(preview.faviconDataUrl, "link-preview-favicon.png", signal),
+    uploadDataUrl(
+      preview.imageDataUrl,
+      "link-preview-image.png",
+      signal,
+      channelId,
+    ),
+    uploadDataUrl(
+      preview.faviconDataUrl,
+      "link-preview-favicon.png",
+      signal,
+      channelId,
+    ),
   ]);
   if (signal.aborted) return null;
   if (image.failed || favicon.failed) return fallbackTag;
@@ -162,10 +179,18 @@ function isReusableJob(job: PreviewJob, now = Date.now()): boolean {
  * the old upload unwinds; the old job's identity check prevents it from
  * deleting or publishing over its replacement.
  */
-export function invalidateLinkPreviewPreparation(href: string): void {
-  const job = jobs.get(href);
+function previewJobKey(href: string, channelId?: string): string {
+  return channelId ? `${channelId}\0${href}` : href;
+}
+
+export function invalidateLinkPreviewPreparation(
+  href: string,
+  channelId?: string,
+): void {
+  const key = previewJobKey(href, channelId);
+  const job = jobs.get(key);
   if (!job) return;
-  jobs.delete(href);
+  jobs.delete(key);
   job.controller.abort();
 }
 
@@ -183,6 +208,7 @@ function previewFingerprint(candidate: SupportedLinkPreview): string | null {
 /** Start or adopt the one preparation job for this exact canonical URL. */
 export function prepareLinkPreview(
   candidate: SupportedLinkPreview,
+  channelId?: string,
 ): Promise<string[] | null> {
   if (
     candidate.href.startsWith("buzz://") ||
@@ -191,7 +217,8 @@ export function prepareLinkPreview(
     return Promise.resolve(null);
   }
   const fingerprint = previewFingerprint(candidate);
-  const existing = jobs.get(candidate.href);
+  const key = previewJobKey(candidate.href, channelId);
+  const existing = jobs.get(key);
   if (
     existing &&
     isReusableJob(existing) &&
@@ -199,7 +226,7 @@ export function prepareLinkPreview(
   ) {
     return existing.promise;
   }
-  if (existing) invalidateLinkPreviewPreparation(candidate.href);
+  if (existing) invalidateLinkPreviewPreparation(candidate.href, channelId);
 
   const controller = new AbortController();
   const job: PreviewJob = {
@@ -211,14 +238,19 @@ export function prepareLinkPreview(
     settled: false,
     settledAt: null,
   };
-  job.promise = buildSnapshot(candidate, controller.signal, (fallbackTag) => {
-    job.fallbackTag = fallbackTag;
-  })
+  job.promise = buildSnapshot(
+    candidate,
+    controller.signal,
+    (fallbackTag) => {
+      job.fallbackTag = fallbackTag;
+    },
+    channelId,
+  )
     .catch(() => null)
     .then((tag) => {
       job.resolvedTag = tag;
-      if (tag === null && jobs.get(candidate.href) === job) {
-        jobs.delete(candidate.href);
+      if (tag === null && jobs.get(key) === job) {
+        jobs.delete(key);
       }
       return tag;
     })
@@ -226,7 +258,7 @@ export function prepareLinkPreview(
       job.settled = true;
       job.settledAt = Date.now();
     });
-  jobs.set(candidate.href, job);
+  jobs.set(key, job);
   return job.promise;
 }
 
@@ -238,6 +270,7 @@ export function prepareLinkPreview(
 export function prepareBackgroundLinkPreviews(
   candidates: readonly SupportedLinkPreview[],
   timeoutMs = POST_SUBMIT_PREVIEW_BUDGET_MS,
+  channelId?: string,
 ): PreparedBackgroundLinkPreviews | null {
   const external = candidates.filter(
     (candidate) =>
@@ -266,11 +299,13 @@ export function prepareBackgroundLinkPreviews(
   });
 
   const pending = external.some(
-    (candidate) => !jobs.get(candidate.href)?.settled,
+    (candidate) => !jobs.get(previewJobKey(candidate.href, channelId))?.settled,
   );
   if (!pending) {
     return preparedSend(
-      Promise.all(external.map(prepareLinkPreview)).then((tags) => ({
+      Promise.all(
+        external.map((candidate) => prepareLinkPreview(candidate, channelId)),
+      ).then((tags) => ({
         status: "ready" as const,
         tags: tags.filter((tag): tag is string[] => tag !== null),
       })),
@@ -280,7 +315,7 @@ export function prepareBackgroundLinkPreviews(
 
   const availableTags = () =>
     external.flatMap((candidate) => {
-      const job = jobs.get(candidate.href);
+      const job = jobs.get(previewJobKey(candidate.href, channelId));
       const tag = job?.resolvedTag ?? job?.fallbackTag;
       return tag ? [tag] : [];
     });
@@ -308,7 +343,9 @@ export function prepareBackgroundLinkPreviews(
     () => complete({ status: "ready", tags: availableTags() }),
     timeoutMs,
   );
-  void Promise.all(external.map(prepareLinkPreview)).then((tags) => {
+  void Promise.all(
+    external.map((candidate) => prepareLinkPreview(candidate, channelId)),
+  ).then((tags) => {
     complete({
       status: "ready",
       tags: tags.filter((tag): tag is string[] => tag !== null),
@@ -316,6 +353,18 @@ export function prepareBackgroundLinkPreviews(
   });
 
   return preparedSend(promise, skip);
+}
+
+/** Promote link previews while retaining their destination-channel binding. */
+export function prepareChannelLinkPreviews(
+  candidates: readonly SupportedLinkPreview[],
+  channelId: string | null,
+): PreparedBackgroundLinkPreviews | null {
+  return prepareBackgroundLinkPreviews(
+    candidates,
+    undefined,
+    channelId ?? undefined,
+  );
 }
 
 export function skipBackgroundLinkPreviews(): void {
@@ -352,5 +401,6 @@ export function useBackgroundLinkPreviewPreparation(): BackgroundPreviewSnapshot
 export const __linkPreviewPreparationTest = {
   isReusableJob,
   jobs,
+  previewJobKey,
   reset: resetLinkPreviewPreparations,
 };

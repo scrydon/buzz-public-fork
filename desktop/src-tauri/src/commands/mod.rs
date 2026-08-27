@@ -32,6 +32,7 @@ mod media_animated;
 mod media_download;
 mod media_gif;
 mod media_raw;
+mod media_relay_upload;
 mod media_snapshot_png;
 mod media_transcode;
 mod media_upload_progress;

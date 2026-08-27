@@ -548,6 +548,7 @@ class ComposeBar extends HookConsumerWidget {
               final descriptor = await _uploadPendingAttachment(
                 uploadService,
                 attachment,
+                channelId: channelId,
                 onProgress: (progress) {
                   if (context.mounted) {
                     uploadProgress.value =

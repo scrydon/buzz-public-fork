@@ -430,7 +430,8 @@ export function useSnapshotSendController(
         // Eligibility is checked from live query-cache and timeout sources,
         // not render-captured state.
         checkEligibilityFn: () => checkSendEligibility(queryClient, channelId),
-        uploadFn: (bytes, filename) => uploadMediaBytes(bytes, filename),
+        uploadFn: (bytes, filename) =>
+          uploadMediaBytes(bytes, filename, undefined, channelId),
         sendFn: (args) => sendMutation.mutateAsync(args),
         setStateFn: commitState,
         buildMessageFn: (descriptor) => {

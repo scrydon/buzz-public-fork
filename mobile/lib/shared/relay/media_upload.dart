@@ -18,6 +18,7 @@ import 'mp4_fast_start.dart';
 import 'relay_provider.dart';
 
 part 'media_upload/platform_bindings.dart';
+part 'media_upload/governance.dart';
 
 const _mediaUploadPath = '/upload';
 const _legacyMediaUploadPath = '/media/upload';
@@ -296,6 +297,7 @@ class MediaUploadService {
 
   Future<BlobDescriptor> uploadImage(
     XFile image, {
+    String? channelId,
     ValueChanged<double>? onProgress,
     UploadCancellationToken? cancellationToken,
   }) async {
@@ -304,6 +306,8 @@ class MediaUploadService {
     return _uploadPreparedBytes(
       preparedImage.bytes,
       mimeType: preparedImage.mimeType,
+      channelId: channelId,
+      displayFilename: _safeAttachmentFilename(image.name),
       onProgress: onProgress,
       cancellationToken: cancellationToken,
     );
@@ -335,6 +339,7 @@ class MediaUploadService {
   /// Sanitizes and uploads [pickedVideo] as an MP4 attachment.
   Future<BlobDescriptor> uploadVideo(
     XFile pickedVideo, {
+    String? channelId,
     ValueChanged<double>? onProgress,
     UploadCancellationToken? cancellationToken,
   }) async {
@@ -361,9 +366,11 @@ class MediaUploadService {
       }
       final bytes = await transcodedFile.readAsBytes();
       _throwIfCancelled(cancellationToken);
-      final video = await uploadBytes(
+      final video = await _uploadPreparedBytes(
         bytes,
         mimeType: 'video/mp4',
+        channelId: channelId,
+        displayFilename: _safeAttachmentFilename(pickedVideo.name),
         onProgress: onProgress == null
             ? null
             : (progress) => onProgress(progress * 0.9),
@@ -406,6 +413,7 @@ class MediaUploadService {
             mimeType: 'image/jpeg',
             name: 'video-poster.jpg',
           ),
+          channelId: channelId,
           onProgress: onProgress == null
               ? null
               : (progress) => onProgress(0.9 + (progress * 0.1)),
@@ -446,6 +454,7 @@ class MediaUploadService {
   /// Uploads [pickedFile] as a size-limited generic attachment.
   Future<BlobDescriptor> uploadFile(
     XFile pickedFile, {
+    String? channelId,
     ValueChanged<double>? onProgress,
     UploadCancellationToken? cancellationToken,
   }) async {
@@ -461,14 +470,17 @@ class MediaUploadService {
     }
     final bytes = await pickedFile.readAsBytes();
     _throwIfCancelled(cancellationToken);
+    final displayFilename = _safeAttachmentFilename(pickedFile.name);
     final descriptor = await _uploadPreparedBytes(
       bytes,
       mimeType: 'application/octet-stream',
       allowGenericFile: true,
+      channelId: channelId,
+      displayFilename: displayFilename,
       onProgress: onProgress,
       cancellationToken: cancellationToken,
     );
-    return descriptor.withFilename(_safeAttachmentFilename(pickedFile.name));
+    return descriptor.withFilename(displayFilename);
   }
 
   Future<BlobDescriptor?> pickAndUploadFile() async {
@@ -505,6 +517,8 @@ class MediaUploadService {
     Uint8List bytes, {
     required String mimeType,
     bool allowGenericFile = false,
+    String? channelId,
+    String? displayFilename,
     ValueChanged<double>? onProgress,
     UploadCancellationToken? cancellationToken,
   }) async {
@@ -521,6 +535,8 @@ class MediaUploadService {
       mimeType: mimeType,
       sha256: sha256,
       path: _mediaUploadPath,
+      channelId: channelId,
+      displayFilename: displayFilename,
       onProgress: onProgress,
       cancellationToken: cancellationToken,
     );
@@ -531,6 +547,8 @@ class MediaUploadService {
         mimeType: mimeType,
         sha256: sha256,
         path: _legacyMediaUploadPath,
+        channelId: channelId,
+        displayFilename: displayFilename,
         onProgress: onProgress,
         cancellationToken: cancellationToken,
       );
@@ -556,6 +574,8 @@ class MediaUploadService {
     required String mimeType,
     required String sha256,
     required String path,
+    String? channelId,
+    String? displayFilename,
     ValueChanged<double>? onProgress,
     UploadCancellationToken? cancellationToken,
   }) async {
@@ -567,7 +587,12 @@ class MediaUploadService {
     );
     request.contentLength = bytes.length;
     request.headers.addAll(
-      _buildUploadHeaders(mimeType: mimeType, sha256: sha256),
+      _buildUploadHeaders(
+        mimeType: mimeType,
+        sha256: sha256,
+        channelId: channelId,
+        displayFilename: displayFilename,
+      ),
     );
     final writeRequest = request.sink
         .addStream(_uploadByteStream(bytes, onProgress))
@@ -582,18 +607,6 @@ class MediaUploadService {
     if (cancellationToken?.isCancelled ?? false) {
       throw const UploadCancelledException();
     }
-  }
-
-  Map<String, String> _buildUploadHeaders({
-    required String mimeType,
-    required String sha256,
-  }) {
-    final headers = <String, String>{
-      'Authorization': _buildUploadAuthHeader(sha256),
-      'Content-Type': mimeType,
-      'X-SHA-256': sha256,
-    };
-    return headers;
   }
 
   String _buildUploadAuthHeader(String sha256) {
@@ -693,29 +706,6 @@ class MediaUploadService {
     }
     return sanitizedBytes;
   }
-}
-
-String _safeAttachmentFilename(String filename) {
-  final segments = filename.split(RegExp(r'[/\\]'));
-  final basename = segments.isEmpty ? '' : segments.last;
-  final sanitized = StringBuffer();
-  var byteLength = 0;
-
-  for (final rune in basename.runes) {
-    if ((rune >= 0 && rune <= 0x1f) || (rune >= 0x7f && rune <= 0x9f)) {
-      continue;
-    }
-
-    final character = String.fromCharCode(rune);
-    final characterByteLength = utf8.encode(character).length;
-    if (byteLength + characterByteLength > 255) break;
-
-    sanitized.write(character);
-    byteLength += characterByteLength;
-  }
-
-  final safeBasename = sanitized.toString().trim();
-  return safeBasename.isEmpty ? 'file' : safeBasename;
 }
 
 Stream<List<int>> _uploadByteStream(

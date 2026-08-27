@@ -112,6 +112,7 @@ test("stock providers preserve Tauri identity, signing, relay, and shell behavio
     );
     let dispatched = false;
     const uploaded = await providers.relay.uploadMediaFile({
+      channelId: "3f5b5b2d-9406-4ba0-b6d5-5ce9e2f78cf8",
       file: {
         name: "note.txt",
         arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer,
@@ -126,6 +127,10 @@ test("stock providers preserve Tauri identity, signing, relay, and shell behavio
     assert.equal(
       calls.at(-1).options.headers["x-buzz-filename"],
       "bm90ZS50eHQ",
+    );
+    assert.equal(
+      calls.at(-1).options.headers["x-buzz-channel-id"],
+      "M2Y1YjViMmQtOTQwNi00YmEwLWI2ZDUtNWNlOWUyZjc4Y2Y4",
     );
     assert.equal(providers.productShell.allowsRoute("/agents"), true);
     assert.equal(

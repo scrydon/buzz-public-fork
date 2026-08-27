@@ -338,10 +338,11 @@ test("rewriteRelayUrl: matches relay origin case-insensitively (uppercase saved 
     const mediaUrl = await import(`./mediaUrl.ts?case=${Date.now()}`);
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    const relayMediaUrl = `https://pending-seed.communities.buzz.xyz/media/${HASH}.png`;
+    const locator = "3f5b5b2d-9406-4ba0-b6d5-5ce9e2f78cf8";
+    const relayMediaUrl = `https://pending-seed.communities.buzz.xyz/media/${HASH}.png?object=${locator}`;
     assert.equal(
       mediaUrl.rewriteRelayUrl(relayMediaUrl),
-      `http://127.0.0.1:54321/media/${HASH}.png`,
+      `http://127.0.0.1:54321/media/${HASH}.png?object=${locator}`,
     );
   } finally {
     globalThis.window = previousWindow;

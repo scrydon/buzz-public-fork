@@ -19,7 +19,7 @@ import {
   stripImetaMediaLines,
 } from "@/features/messages/lib/imetaMediaMarkdown";
 import { useAttachmentEditing } from "@/features/messages/lib/useAttachmentEditing";
-import { useMediaUpload } from "@/features/messages/lib/useMediaUpload";
+import { useDeferredMediaUpload } from "@/features/messages/lib/useMediaUpload";
 import {
   cancelBackgroundMediaUploads,
   saveQueuedAttachmentsForDraft,
@@ -64,8 +64,8 @@ import { useComposerContentState } from "./useComposerContentState";
 import { useComposerPasteHandler } from "./useComposerPasteHandler";
 import { useDraftPersistLifecycle } from "./useDraftPersistSnapshot";
 import { submitMessageEdit } from "./submitMessageEdit";
-import { prepareBackgroundLinkPreviews } from "@/features/messages/lib/linkPreviewPreparationStore";
-import { useComposerLinkPreviews } from "./useComposerLinkPreviews";
+import { prepareChannelLinkPreviews } from "@/features/messages/lib/linkPreviewPreparationStore";
+import { useChannelLinkPreviews } from "./useComposerLinkPreviews";
 import { scheduleSettleGatedAutoSubmit } from "./messageComposerAutoSubmit";
 import type { MessageComposerProps } from "./MessageComposer.types";
 function MessageComposerImpl({
@@ -114,7 +114,7 @@ function MessageComposerImpl({
     previewList: composerLinkPreviews,
     getLiveCandidates: getLiveLinkPreviewCandidates,
     getReadyTags: getReadyLinkPreviewTags,
-  } = useComposerLinkPreviews(previewContent, editTarget == null);
+  } = useChannelLinkPreviews(previewContent, editTarget == null, channelId);
   const [isEmojiPickerOpen, setIsEmojiPickerOpen] = React.useState(false);
   const [isFormattingOpen, setIsFormattingOpen] = React.useState(false);
   const [spoileredAttachmentUrls, setSpoileredAttachmentUrls] = React.useState<
@@ -142,7 +142,7 @@ function MessageComposerImpl({
   const preEditSnapshotRef = React.useRef<{
     content: string;
     pendingImeta: ImetaMedia[];
-    queuedAttachments: ReturnType<typeof useMediaUpload>["queuedAttachments"];
+    queuedAttachments: Required<MessageComposerProps>["mediaController"]["queuedAttachments"];
     spoileredAttachmentUrls: Set<string>;
   } | null>(null);
   const mentions = useMentions(channelId, undefined, profiles, {
@@ -157,7 +157,7 @@ function MessageComposerImpl({
     typingParentEventId,
     typingRootEventId,
   );
-  const internalMedia = useMediaUpload({ deferUploadsUntilSend: true });
+  const internalMedia = useDeferredMediaUpload(channelId);
   const media = mediaController ?? internalMedia;
   const [isDeferredEditPending, setDeferredEditPending] = React.useState(false);
   const composerDisabled = disabled || isDeferredEditPending;
@@ -621,7 +621,7 @@ function MessageComposerImpl({
         (tag) => tag[1] === "none",
       )
         ? null
-        : prepareBackgroundLinkPreviews(getLiveLinkPreviewCandidates());
+        : prepareChannelLinkPreviews(getLiveLinkPreviewCandidates(), channelId);
       await mentionSendFlow.sendMessageWithMentionFlow({
         addressedAgentPubkeys: persistentAudience.pubkeys,
         capturedChannelId: channelId,

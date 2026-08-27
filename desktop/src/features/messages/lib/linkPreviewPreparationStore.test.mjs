@@ -43,6 +43,23 @@ test.afterEach(() => {
   __linkPreviewPreparationTest.reset();
 });
 
+test("scopes governed media preparations to their destination channel", () => {
+  const firstChannel = __linkPreviewPreparationTest.previewJobKey(
+    first.href,
+    "channel-a",
+  );
+  const secondChannel = __linkPreviewPreparationTest.previewJobKey(
+    first.href,
+    "channel-b",
+  );
+
+  assert.notEqual(firstChannel, secondChannel);
+  assert.equal(
+    __linkPreviewPreparationTest.previewJobKey(first.href),
+    first.href,
+  );
+});
+
 test("adopts one in-flight job for the same canonical URL", () => {
   const pending = deferred();
   seed(first, pending.promise);

@@ -10,6 +10,8 @@ mod client;
 mod config;
 mod context;
 mod mapping;
+mod media;
+mod media_wire;
 mod outbox;
 mod providers;
 mod revocation;
@@ -19,5 +21,8 @@ mod wire;
 mod tests;
 
 pub use config::{ScrydonConfigError, ScrydonProviderConfig, ScrydonTenantMapping};
+pub use media::{
+    ScrydonMediaLifecycle, GOVERNED_MEDIA_MIGRATION_SQL, SCRYDON_GOVERNED_MEDIA_MAX_BYTES,
+};
 pub use outbox::{ScrydonEvidenceOutbox, EVIDENCE_OUTBOX_MIGRATION_SQL};
 pub use providers::provider_set;

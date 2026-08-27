@@ -485,16 +485,23 @@ export async function uploadMedia(
 }
 export async function pickAndUploadMedia(
   progressId?: string,
+  channelId?: string,
 ): Promise<BlobDescriptor[]> {
-  return invokeTauri<BlobDescriptor[]>("pick_and_upload_media", { progressId });
+  return invokeTauri<BlobDescriptor[]>("pick_and_upload_media", {
+    channelId,
+    progressId,
+  });
 }
 export async function uploadMediaBytes(
   data: number[],
   filename?: string,
   /** Correlation id for `media-upload-progress` events from the Rust side. */
   progressId?: string,
+  /** Authoritative target channel for governed media profiles. */
+  channelId?: string,
 ): Promise<BlobDescriptor> {
   return invokeTauri<BlobDescriptor>("upload_media_bytes", {
+    channelId,
     data,
     filename,
     progressId,

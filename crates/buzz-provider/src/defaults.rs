@@ -14,7 +14,8 @@ use crate::contracts::{
 };
 use crate::traits::{
     AgentDispatchProvider, AuthorizationProvider, ComplianceRecorder, ContentAdmissionProvider,
-    InternalEventPublicationProvider, PrincipalResolver, RevocationProvider,
+    InternalEventPublicationProvider, MediaLifecycleProvider, PrincipalResolver,
+    RevocationProvider,
 };
 use crate::{ProviderError, ProviderResult};
 
@@ -190,6 +191,10 @@ pub struct ProviderSet {
     ///
     /// `None` preserves stock Buzz behavior and keeps the internal route absent.
     pub internal_event_publication: Option<Arc<dyn InternalEventPublicationProvider>>,
+    /// Optional external governed-media lifecycle.
+    ///
+    /// `None` preserves the stock Blossom validation and S3 storage pipeline.
+    pub media_lifecycle: Option<Arc<dyn MediaLifecycleProvider>>,
 }
 
 impl ProviderSet {
@@ -210,6 +215,7 @@ impl ProviderSet {
             compliance,
             agent_dispatch,
             internal_event_publication: None,
+            media_lifecycle: None,
         }
     }
 
@@ -219,6 +225,12 @@ impl ProviderSet {
         provider: Arc<dyn InternalEventPublicationProvider>,
     ) -> Self {
         self.internal_event_publication = Some(provider);
+        self
+    }
+
+    /// Adds the opt-in externally governed media lifecycle seam.
+    pub fn with_media_lifecycle(mut self, provider: Arc<dyn MediaLifecycleProvider>) -> Self {
+        self.media_lifecycle = Some(provider);
         self
     }
 }

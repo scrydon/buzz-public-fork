@@ -52,6 +52,12 @@ Production advances only through a paired Scrydon release manifest containing th
 fork SHA, `scrydon/main` SHA, image digests, migration heads, contract version,
 compatibility result, SBOM, and provenance.
 
+The Scrydon media lifecycle is documented in
+[docs/scrydon-governed-media.md](docs/scrydon-governed-media.md). It keeps object
+bytes, scanning, and viewer-specific releases in Scrydon while Buzz stores only
+an adapter-owned opaque locator index; the ordinary Buzz media path remains the
+default when the profile is disabled.
+
 ## Security and vulnerability intake
 
 Upstream vulnerabilities should follow Block's process in [SECURITY.md](SECURITY.md).

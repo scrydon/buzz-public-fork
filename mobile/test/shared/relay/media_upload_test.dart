@@ -427,6 +427,49 @@ void main() {
     });
 
     test(
+      'binds an attachment upload to its channel and safe filename',
+      () async {
+        http.Request? capturedRequest;
+        final client = http_testing.MockClient((request) async {
+          capturedRequest = request;
+          return http.Response(
+            jsonEncode({
+              'url': 'https://relay.example/media/test.png',
+              'sha256': request.headers['X-SHA-256'],
+              'size': _pngBytes.length,
+              'type': 'image/png',
+              'uploaded': 1,
+            }),
+            HttpStatus.ok,
+          );
+        });
+        final service = MediaUploadService(
+          baseUrl: 'https://relay.example',
+          nsec: nostr.Keys.generate().nsec,
+          httpClient: client,
+          pickGalleryVideo: () async => null,
+          pickGalleryImage: () async => null,
+        );
+
+        await service.uploadImage(
+          _NamedXFile(_pngBytes, '../quarterly\nreport.png'),
+          channelId: '018f767c-66d5-7bb8-b3f2-79b4c6c95788',
+        );
+
+        expect(
+          capturedRequest!.headers['X-Buzz-Media-Channel-Id'],
+          '018f767c-66d5-7bb8-b3f2-79b4c6c95788',
+        );
+        final encodedFilename =
+            capturedRequest!.headers['X-Buzz-Media-Filename']!;
+        expect(
+          utf8.decode(base64Url.decode(base64Url.normalize(encodedFilename))),
+          'quarterlyreport.png',
+        );
+      },
+    );
+
+    test(
       'retries the legacy upload route when the standard route is absent',
       () async {
         final requests = <http.Request>[];

@@ -4,9 +4,10 @@ use async_trait::async_trait;
 
 use crate::contracts::{
     AgentDispatchRequest, AgentDispatchResult, AuthorizationDecision, AuthorizationRequest,
-    ComplianceRecord, ContentAdmissionDecision, ContentAdmissionRequest,
-    InternalEventPublicationRequest, PrincipalResolutionRequest, ResolvedPrincipal,
-    RevocationCheckRequest, RevocationCommand, RevocationDecision,
+    ComplianceRecord, ContentAdmissionDecision, ContentAdmissionRequest, GovernedMediaObject,
+    InternalEventPublicationRequest, MediaAccessDecision, MediaReadDecision, MediaReadRequest,
+    MediaResolveRequest, MediaUploadDecision, MediaUploadRequest, PrincipalResolutionRequest,
+    ResolvedPrincipal, RevocationCheckRequest, RevocationCommand, RevocationDecision,
 };
 use crate::ProviderResult;
 
@@ -76,4 +77,33 @@ pub trait InternalEventPublicationProvider: Send + Sync {
         &self,
         request: &InternalEventPublicationRequest,
     ) -> ProviderResult<ResolvedPrincipal>;
+}
+
+/// Owns an optional externally governed media storage and release lifecycle.
+///
+/// Stock Buzz does not install this provider and continues using its existing
+/// Blossom/S3 pipeline. Relay code invokes this seam only after authentication,
+/// channel-bound authorization, exact-byte validation, and digest verification.
+#[async_trait]
+pub trait MediaLifecycleProvider: Send + Sync {
+    /// Maximum exact byte length the provider will accept for one upload.
+    fn max_upload_bytes(&self) -> u64;
+
+    /// Allocates, stores, scans, and releases exact canonical bytes.
+    async fn upload(&self, request: &MediaUploadRequest) -> ProviderResult<MediaUploadDecision>;
+
+    /// Resolves a provider locator without granting byte access.
+    async fn resolve(
+        &self,
+        request: &MediaResolveRequest,
+    ) -> ProviderResult<Option<GovernedMediaObject>>;
+
+    /// Reauthorizes a viewer for metadata-only `HEAD` access.
+    async fn authorize_read(
+        &self,
+        request: &MediaReadRequest,
+    ) -> ProviderResult<MediaAccessDecision>;
+
+    /// Reauthorizes a viewer and returns exact bytes through the provider boundary.
+    async fn read(&self, request: &MediaReadRequest) -> ProviderResult<MediaReadDecision>;
 }

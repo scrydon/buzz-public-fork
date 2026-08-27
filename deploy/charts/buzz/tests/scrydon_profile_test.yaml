@@ -119,6 +119,12 @@ tests:
           path: spec.template.spec.containers[0].env[0].valueFrom.secretKeyRef.name
           value: buzz-runtime
         template: templates/migration-job.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: BUZZ_PROVIDER_PROFILE
+            value: scrydon
+        template: templates/migration-job.yaml
 
   - it: qualifies the dedicated TLS Valkey protocol before rollout
     asserts:

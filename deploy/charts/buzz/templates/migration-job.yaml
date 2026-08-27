@@ -49,6 +49,10 @@ spec:
                 secretKeyRef:
                   name: {{ include "buzz.envSecretName" . }}
                   key: DATABASE_URL
+            {{- if .Values.scrydon.enabled }}
+            - name: BUZZ_PROVIDER_PROFILE
+              value: scrydon
+            {{- end }}
           resources:
             {{- toYaml .Values.migrate.preUpgradeJob.resources | nindent 12 }}
 {{- end }}

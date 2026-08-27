@@ -23,6 +23,7 @@ use super::{
 pub async fn upload_media_bytes(
     data: Vec<u8>,
     filename: Option<String>,
+    channel_id: Option<String>,
     progress_id: Option<String>,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -31,6 +32,7 @@ pub async fn upload_media_bytes(
     let result = upload_media_bytes_inner(
         data,
         filename,
+        channel_id,
         progress_id.clone(),
         app,
         state,
@@ -85,12 +87,14 @@ pub async fn upload_media_bytes_raw(
         InvokeBody::Json(_) => return Err("raw upload requires a byte body".to_string()),
     };
     let filename = optional_raw_upload_header(&request, "x-buzz-filename")?;
+    let channel_id = optional_raw_upload_header(&request, "x-buzz-channel-id")?;
     let progress_id = optional_raw_upload_header(&request, "x-buzz-progress-id")?;
 
     let cancellation = begin_media_upload(progress_id.as_deref());
     let result = upload_media_bytes_inner(
         data,
         filename,
+        channel_id,
         progress_id.clone(),
         app,
         state,

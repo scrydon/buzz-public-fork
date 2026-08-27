@@ -3,6 +3,7 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use tauri::Emitter;
 use tokio_util::sync::CancellationToken;
 
@@ -64,6 +65,8 @@ pub(super) struct UploadAttempt<'a> {
     pub auth_header: &'a str,
     pub mime: &'a str,
     pub sha256: &'a str,
+    pub channel_id: Option<&'a str>,
+    pub display_filename: Option<&'a str>,
     pub body: bytes::Bytes,
     pub progress: Option<&'a (tauri::AppHandle, String)>,
     pub cancellation: Option<&'a CancellationToken>,
@@ -78,16 +81,27 @@ pub(super) async fn send_upload_attempt(
         auth_header,
         mime,
         sha256,
+        channel_id,
+        display_filename,
         body,
         progress,
         cancellation,
     } = attempt;
-    let req = state
+    let mut req = state
         .http_client
         .put(url)
         .header("Authorization", auth_header)
         .header("Content-Type", mime)
         .header("X-SHA-256", sha256);
+    if let Some(channel_id) = channel_id {
+        req = req.header("X-Buzz-Media-Channel-Id", channel_id);
+    }
+    if let Some(display_filename) = display_filename {
+        req = req.header(
+            "X-Buzz-Media-Filename",
+            URL_SAFE_NO_PAD.encode(display_filename.as_bytes()),
+        );
+    }
 
     let response = if let Some((app, progress_id)) = progress {
         let app = app.clone();

@@ -344,21 +344,25 @@ Future<void> _retainAndQueueImages(
 Future<BlobDescriptor> _uploadPendingAttachment(
   MediaUploadService service,
   _PendingAttachment attachment, {
+  required String channelId,
   ValueChanged<double>? onProgress,
   UploadCancellationToken? cancellationToken,
 }) => switch (attachment.kind) {
   _PendingAttachmentKind.image => service.uploadImage(
     attachment.file,
+    channelId: channelId,
     onProgress: onProgress,
     cancellationToken: cancellationToken,
   ),
   _PendingAttachmentKind.video => service.uploadVideo(
     attachment.file,
+    channelId: channelId,
     onProgress: onProgress,
     cancellationToken: cancellationToken,
   ),
   _PendingAttachmentKind.file => service.uploadFile(
     attachment.file,
+    channelId: channelId,
     onProgress: onProgress,
     cancellationToken: cancellationToken,
   ),

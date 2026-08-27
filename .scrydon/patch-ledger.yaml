@@ -177,3 +177,83 @@ patches:
       - path: desktop/src/shared/ui/markdown/componentMapCache.test.mjs
       - path: desktop/src/shared/ui/markdown/types.ts
     conflict_history: []
+  - id: SCRYDON-0005
+    title: Channel-bound governed media lifecycle
+    category: extension-seam
+    status: active
+    owner: XavierGeerinck
+    rationale: >-
+      Keep exact media bytes, malware and DLP scanning, release decisions, and
+      viewer-bound read grants under Scrydon's central authority while preserving
+      Blossom authentication, same-origin Buzz URLs, and stock Buzz behavior when
+      the provider is absent. Store only an adapter-owned allocation locator in
+      Buzz PostgreSQL and propagate the final channel through every message media
+      path so cross-channel cache or object reuse cannot bypass policy.
+    upstream_pr: null
+    removal_condition: >-
+      Remove if upstream accepts an equivalent optional governed-media lifecycle
+      and destination-scoped client upload contract, or if Scrydon no longer
+      distributes the governed Buzz integration.
+    tests:
+      - cargo test -p buzz-provider
+      - cargo test -p buzz-provider-scrydon media
+      - cargo test -p buzz-relay governed_
+      - cargo clippy -p buzz-admin -p buzz-provider -p buzz-provider-scrydon -p buzz-relay --all-targets -- -D warnings
+      - pnpm --dir desktop typecheck
+      - pnpm --dir desktop test
+      - cargo test --manifest-path desktop/src-tauri/Cargo.toml -p buzz-desktop
+      - cd mobile && flutter analyze
+      - cd mobile && flutter test test/shared/relay/media_upload_test.dart test/features/channels/compose_bar_test.dart
+      - helm unittest deploy/charts/buzz -f tests/scrydon_profile_test.yaml
+      - just ci
+    touched_paths:
+      - path: .scrydon/patch-ledger.yaml
+      - path: Cargo.lock
+      - path: SCRYDON.md
+      - path: crates/buzz-admin/Cargo.toml
+      - path: crates/buzz-admin/src/main.rs
+      - path: crates/buzz-provider/src/contracts.rs
+      - path: crates/buzz-provider/src/defaults.rs
+      - path: crates/buzz-provider/src/lib.rs
+      - path: crates/buzz-provider/src/traits.rs
+      - path: crates/buzz-provider/tests/provider_contracts.rs
+      - path: crates/buzz-provider-scrydon/migrations/0002_governed_media_index.sql
+      - path: crates/buzz-provider-scrydon/src/client.rs
+      - path: crates/buzz-provider-scrydon/src/lib.rs
+      - path: crates/buzz-provider-scrydon/src/media.rs
+      - path: crates/buzz-provider-scrydon/src/media_wire.rs
+      - path: crates/buzz-relay/src/api/media.rs
+      - path: crates/buzz-relay/src/main.rs
+      - path: deploy/charts/buzz/README.md
+      - path: deploy/charts/buzz/templates/migration-job.yaml
+      - path: deploy/charts/buzz/tests/scrydon_profile_test.yaml
+      - path: desktop/src-tauri/src/commands/media.rs
+      - path: desktop/src-tauri/src/commands/media_raw.rs
+      - path: desktop/src-tauri/src/commands/media_relay_upload.rs
+      - path: desktop/src-tauri/src/commands/media_upload_progress.rs
+      - path: desktop/src-tauri/src/commands/mod.rs
+      - path: desktop/src/features/agents/ui/useSnapshotSendController.ts
+      - path: desktop/src/features/channels/ui/ChannelPane.tsx
+      - path: desktop/src/features/forum/ui/ForumComposer.tsx
+      - path: desktop/src/features/messages/lib/backgroundMediaUploadStore.test.mjs
+      - path: desktop/src/features/messages/lib/backgroundMediaUploadStore.ts
+      - path: desktop/src/features/messages/lib/linkPreviewPreparationStore.test.mjs
+      - path: desktop/src/features/messages/lib/linkPreviewPreparationStore.ts
+      - path: desktop/src/features/messages/lib/useMediaUpload.ts
+      - path: desktop/src/features/messages/ui/MessageComposer.tsx
+      - path: desktop/src/features/messages/ui/useComposerLinkPreviews.tsx
+      - path: desktop/src/features/messages/ui/useMentionSendFlow.ts
+      - path: desktop/src/shared/api/tauri.ts
+      - path: desktop/src/shared/api/tauriMedia.ts
+      - path: desktop/src/shared/clientExtensions/clientProviders.test.mjs
+      - path: desktop/src/shared/clientExtensions/tauriDefaults.ts
+      - path: desktop/src/shared/clientExtensions/types.ts
+      - path: desktop/src/shared/lib/mediaUrl.test.mjs
+      - path: docs/scrydon-governed-media.md
+      - path: mobile/lib/features/channels/compose_bar/attachments.dart
+      - path: mobile/lib/features/channels/compose_bar/compose_bar_widget.dart
+      - path: mobile/lib/shared/relay/media_upload.dart
+      - path: mobile/lib/shared/relay/media_upload/governance.dart
+      - path: mobile/test/features/channels/compose_bar_test.dart
+      - path: mobile/test/shared/relay/media_upload_test.dart
+    conflict_history: []

@@ -8,9 +8,11 @@ export async function uploadMediaFile(
   progressId?: string,
   signal?: AbortSignal,
   onDispatch?: () => void,
+  channelId?: string,
 ): Promise<BlobDescriptor> {
   return getClientProviders().relay.uploadMediaFile({
     file,
+    channelId,
     progressId,
     signal,
     onDispatch,

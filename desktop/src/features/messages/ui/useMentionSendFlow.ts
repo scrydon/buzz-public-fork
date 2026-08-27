@@ -583,6 +583,7 @@ export function useMentionSendFlow({
             settleUpload = resolve;
           });
           uploadStarted = preparedUpload.start({
+            channelId: sendChannelId ?? undefined,
             onComplete: async (uploaded, signal) => {
               try {
                 await finishSend(uploaded, signal);

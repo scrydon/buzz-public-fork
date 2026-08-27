@@ -52,6 +52,12 @@ pub type ClassificationSchemeId = BoundedString<256>;
 pub type WorkloadId = BoundedString<63>;
 /// Bounded SPIFFE workload identifier.
 pub type WorkloadSpiffeId = BoundedString<512>;
+/// Opaque provider-owned identifier carried in a governed media URL.
+pub type MediaObjectId = BoundedString<256>;
+/// Canonical media type selected from validated bytes.
+pub type MediaType = BoundedString<255>;
+/// Bounded display-only filename supplied to the governance boundary.
+pub type MediaFilename = BoundedString<512>;
 
 /// Credential-free reference to an authority-owned principal/key binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,6 +325,125 @@ pub struct AuthorizationRequest {
     pub resource: ResourceDescriptor,
     /// Optional digest of bounded request/event metadata, never raw secret content.
     pub metadata_digest: Option<[u8; 32]>,
+}
+
+/// Exact canonical bytes and governed context supplied to an opt-in media provider.
+///
+/// The relay verifies the Blossom authorization, body digest, media structure,
+/// principal, channel, and preceding authorization decision before constructing
+/// this request. Implementations must not reinterpret client tags as authority.
+#[derive(Debug, Clone)]
+pub struct MediaUploadRequest {
+    /// Server-derived request context.
+    pub context: RequestContext,
+    /// Live principal that authorized the upload.
+    pub principal: ResolvedPrincipal,
+    /// Server-validated media resource, including its channel.
+    pub resource: ResourceDescriptor,
+    /// Relay authorization decision preceding the lifecycle call.
+    pub authorization_decision_id: DecisionId,
+    /// Authoritative classification and audience projection.
+    pub resource_projection: AuthorizedResourceProjection,
+    /// SHA-256 digest of the exact canonical bytes.
+    pub content_sha256: [u8; 32],
+    /// Exact bytes to store, scan, and later serve.
+    pub bytes: Arc<[u8]>,
+    /// Canonical media type selected from the validated bytes.
+    pub media_type: MediaType,
+    /// Bounded display-only filename.
+    pub display_filename: MediaFilename,
+}
+
+/// Stable metadata for one provider-owned governed media object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GovernedMediaObject {
+    /// Provider contract version.
+    pub version: u16,
+    /// Opaque locator safe to carry in a same-origin Buzz media URL.
+    pub object_id: MediaObjectId,
+    /// Authoritative channel to which the object is bound.
+    pub channel_id: Uuid,
+    /// SHA-256 digest of the stored exact bytes.
+    pub content_sha256: [u8; 32],
+    /// Exact stored byte length.
+    pub content_length: u64,
+    /// Canonical stored media type.
+    pub media_type: MediaType,
+    /// Bounded display-only filename.
+    pub display_filename: MediaFilename,
+    /// Original successful upload time in Unix milliseconds.
+    pub uploaded_at_unix_ms: i64,
+}
+
+impl GovernedMediaObject {
+    /// Rejects an object using an unsupported provider contract version.
+    pub fn validate_version(&self) -> ProviderResult<()> {
+        validate_contract_version(self.version)
+    }
+}
+
+/// Result of an opt-in governed media upload lifecycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaUploadDecision {
+    /// Exact bytes were allocated, stored, scanned clean, and released.
+    Released(GovernedMediaObject),
+    /// Policy or content validation rejected the object.
+    Rejected {
+        /// Stable bounded rejection code.
+        code: OutcomeCode,
+        /// Client-safe bounded explanation.
+        public_message: PublicMessage,
+    },
+}
+
+/// Provider-owned locator resolution performed after transport authentication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaResolveRequest {
+    /// Server-derived tenant/request context.
+    pub context: RequestContext,
+    /// Hash encoded in the requested media path.
+    pub content_sha256: [u8; 32],
+    /// Opaque provider locator encoded in the same-origin URL.
+    pub object_id: MediaObjectId,
+}
+
+/// Current viewer and authorization context for a governed media read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaReadRequest {
+    /// Server-derived request context.
+    pub context: RequestContext,
+    /// Live viewer principal.
+    pub principal: ResolvedPrincipal,
+    /// Server-derived media resource, including the resolved channel.
+    pub resource: ResourceDescriptor,
+    /// Relay authorization decision preceding the lifecycle call.
+    pub authorization_decision_id: DecisionId,
+    /// Authoritative classification and audience projection.
+    pub resource_projection: AuthorizedResourceProjection,
+    /// Provider-owned object metadata resolved before authorization.
+    pub object: GovernedMediaObject,
+}
+
+/// Result of a viewer-bound governed media access check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaAccessDecision {
+    /// The live viewer may access the clean object.
+    Allowed,
+    /// The object or its current governed projection is no longer available.
+    NotFound,
+    /// Current policy rejected access without revealing protected metadata.
+    Rejected,
+}
+
+/// Result of a viewer-bound governed media byte read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaReadDecision {
+    /// Exact integrity-checked bytes are ready to serve.
+    Ready(Arc<[u8]>),
+    /// The object or its current governed projection is no longer available.
+    NotFound,
+    /// Current policy rejected access without revealing protected metadata.
+    Rejected,
 }
 
 /// Authorization provider decision.

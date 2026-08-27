@@ -868,6 +868,7 @@ dependencies = [
  "buzz-db",
  "buzz-deletion",
  "buzz-media",
+ "buzz-provider-scrydon",
  "buzz-pubsub",
  "buzz-search",
  "buzz-workflow",

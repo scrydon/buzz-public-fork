@@ -76,6 +76,7 @@ fn projection() -> AuthorizedResourceProjection {
 #[tokio::test]
 async fn stock_provider_set_preserves_default_behavior() {
     let providers = ProviderSet::default();
+    assert!(providers.media_lifecycle.is_none());
     let context = context();
     let principal = providers
         .principal_resolver

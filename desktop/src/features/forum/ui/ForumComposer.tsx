@@ -73,7 +73,7 @@ export function ForumComposer({
 
   const mentions = useMentions(channelId, members, profiles, { channelType });
   const channelLinks = useChannelLinks();
-  const media = useMediaUpload();
+  const media = useMediaUpload({ channelId });
   const { handlePaperclipClick, handleToolbarMouseDown, shouldIgnoreBlur } =
     useCompactComposerInteractions({
       compact,

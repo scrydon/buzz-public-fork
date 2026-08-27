@@ -153,11 +153,14 @@ async function captureVideoPosterFrame(
 }
 
 type UseMediaUploadOptions = {
+  /** Server-resolved target channel used by governed media profiles. */
+  channelId?: string | null;
   /** Keep newly selected videos local until the message is submitted. */
   deferUploadsUntilSend?: boolean;
 };
 
 export function useMediaUpload({
+  channelId = null,
   deferUploadsUntilSend = false,
 }: UseMediaUploadOptions = {}) {
   const e2eConfig = (
@@ -607,6 +610,9 @@ export function useMediaUpload({
             const descriptor = await uploadMediaFile(
               file,
               uploadProgressId(previewId),
+              undefined,
+              undefined,
+              channelId ?? undefined,
             );
             fillSlot(slotIndex, descriptor, previewId, epoch);
           } catch (err) {
@@ -615,7 +621,7 @@ export function useMediaUpload({
         })();
       }
     },
-    [fillSlot, onUploadError, reserveSlots, reserveUploadingPreview],
+    [channelId, fillSlot, onUploadError, reserveSlots, reserveUploadingPreview],
   );
 
   const openFilePicker = useFilePicker();
@@ -637,7 +643,10 @@ export function useMediaUpload({
     setUploadingCount((c) => c + 1);
     const epoch = uploadEpochRef.current;
     try {
-      const descriptors = await pickAndUploadMedia(uploadProgressId(previewId));
+      const descriptors = await pickAndUploadMedia(
+        uploadProgressId(previewId),
+        channelId ?? undefined,
+      );
       if (isUploadCanceled(previewId)) return;
       finishUpload(previewId);
       if (isUploadStale(epoch)) return;
@@ -651,6 +660,7 @@ export function useMediaUpload({
     }
   }, [
     queueUntilSend,
+    channelId,
     finishUpload,
     isUploadCanceled,
     isUploadStale,
@@ -765,6 +775,9 @@ export function useMediaUpload({
         const descriptor = await uploadMediaFile(
           file,
           uploadProgressId(previewId),
+          undefined,
+          undefined,
+          channelId ?? undefined,
         );
         onUploaded(descriptor, previewId, epoch);
       } catch (err) {
@@ -774,6 +787,7 @@ export function useMediaUpload({
     [
       onUploaded,
       onUploadError,
+      channelId,
       queueFiles,
       reserveUploadingPreview,
       shouldQueueFile,
@@ -811,6 +825,7 @@ export function useMediaUpload({
           [...bytes],
           filename,
           uploadProgressId(previewId),
+          channelId ?? undefined,
         );
         if (isUploadCanceled(previewId)) return null;
         finishUpload(previewId);
@@ -831,7 +846,13 @@ export function useMediaUpload({
         throw err;
       }
     },
-    [finishUpload, isUploadCanceled, onUploadError, reserveUploadingPreview],
+    [
+      channelId,
+      finishUpload,
+      isUploadCanceled,
+      onUploadError,
+      reserveUploadingPreview,
+    ],
   );
 
   /**
@@ -968,3 +989,8 @@ export function useMediaUpload({
 }
 
 export type MediaUploadController = ReturnType<typeof useMediaUpload>;
+
+/** A destination-bound controller that keeps selected bytes local until send. */
+export function useDeferredMediaUpload(channelId?: string | null) {
+  return useMediaUpload({ channelId, deferUploadsUntilSend: true });
+}

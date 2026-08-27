@@ -91,6 +91,7 @@ export interface RelayBridge {
   }): Promise<RelayConnection>;
   uploadMediaFile(input: {
     file: File;
+    channelId?: string;
     progressId?: string;
     signal?: AbortSignal;
     onDispatch?: () => void;

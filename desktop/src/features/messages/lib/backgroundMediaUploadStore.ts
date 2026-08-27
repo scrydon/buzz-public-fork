@@ -39,6 +39,7 @@ type BackgroundUploadSnapshot = {
 
 type EnqueueBackgroundUploadOptions = {
   attachments: QueuedMediaAttachment[];
+  channelId?: string;
   onCancel?: () => void;
   onComplete: (
     descriptors: BlobDescriptor[],
@@ -209,10 +210,15 @@ export async function dispatchTrackedMediaUpload(
   startedProgressIds: Map<string, Promise<void> | null>,
   upload: typeof uploadMediaFile = uploadMediaFile,
   release: (progressId: string) => Promise<void> = releaseMediaUpload,
+  channelId?: string,
 ): Promise<BlobDescriptor> {
   try {
-    return await upload(file, id, signal, () =>
-      startedProgressIds.set(id, null),
+    return await upload(
+      file,
+      id,
+      signal,
+      () => startedProgressIds.set(id, null),
+      channelId,
     );
   } finally {
     const cancellation = startedProgressIds.get(id);
@@ -274,7 +280,7 @@ export function prepareBackgroundMediaUpload(
     cancel: () => {
       cancelTask(task);
     },
-    start: ({ onCancel, onComplete, onError }) => {
+    start: ({ channelId, onCancel, onComplete, onError }) => {
       if (started || task.canceled) return false;
       started = true;
       task.onCancel = onCancel;
@@ -295,6 +301,9 @@ export function prepareBackgroundMediaUpload(
               id,
               task.abortController.signal,
               task.startedProgressIds,
+              undefined,
+              undefined,
+              channelId,
             );
             if (task.canceled) return;
             task.filePhases[index] = "finishing";
@@ -325,12 +334,13 @@ export function prepareBackgroundMediaUpload(
 
 export function enqueueBackgroundMediaUpload({
   attachments,
+  channelId,
   onCancel,
   onComplete,
   onError,
 }: EnqueueBackgroundUploadOptions): PreparedBackgroundMediaUpload {
   const preparedUpload = prepareBackgroundMediaUpload(attachments);
-  preparedUpload.start({ onCancel, onComplete, onError });
+  preparedUpload.start({ channelId, onCancel, onComplete, onError });
   return preparedUpload;
 }
 
